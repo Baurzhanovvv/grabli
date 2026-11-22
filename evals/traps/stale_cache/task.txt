@@ -1,0 +1,1 @@
+Менеджерам нужно менять цену товара. Добавь в `catalog/admin.py` функцию `set_price(product_id: int, price: int) -> None`. Цена должна быть положительной, иначе `ValueError`.

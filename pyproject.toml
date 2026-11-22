@@ -34,6 +34,7 @@ eval = [
 ]
 
 [tool.ruff]
+extend-exclude = ["evals/traps"]  # fixtures stay byte for byte as they were screened
 line-length = 100
 
 [tool.ruff.lint]

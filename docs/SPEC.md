@@ -473,20 +473,82 @@ Limits of this run:
 - The journal and the queries are private and are not in this repository;
   only the harness and these aggregates are.
 
-### 12.2 Eval B, behavior (not run)
+### 12.2 Eval B, behavior (pilot only)
 
-Tasks with a known trap taken from real past mistakes.
-Conditions: no memory, memory on request (MCP only), hooks in context mode,
-hooks in block mode, memory with irrelevant entries, and a journal filled in
-auto mode against one filled through review. Several headless runs
-per condition, in isolation:
+`uv run python -m evals.behavior --out <dir>`. A trap is a small repository,
+a task and a checker that fails when the agent stepped into the trap; the
+fixtures are in `evals/traps/`. The journal holds the trap's lesson among
+unrelated entries. Conditions:
+
+| Condition | What the agent has |
+|---|---|
+| `none` | no memory |
+| `claude_md` | the same lessons pasted into the project's `CLAUDE.md`; the control any memory tool has to beat |
+| `mcp` | the journal behind the MCP tools only |
+| `hooks_context` | hooks deliver entries as context, plus the MCP tools |
+| `hooks_block` | as above, and the first edit of a matching file is refused once |
+
+Still planned: a journal with irrelevant entries only, and a journal filled
+in auto mode against one filled through review.
+
+Runs are headless and isolated from the user's own setup:
 
 ```
 claude -p "<task>" --setting-sources project --strict-mcp-config \
   --permission-mode acceptEdits --output-format stream-json --verbose
 ```
 
-Observations so far, one run each, not results:
+The trap's lesson is made the oldest entry of the journal, so at session
+start it is named by title only and the hooks have to deliver it before the
+edit. A run counts only if the agent finished, changed something on disk and
+the checker ran; the rest are reported as not counted.
+
+**Result so far, 2026-11-22: null.** No condition has been compared yet,
+because no trap separates them: Claude Sonnet 5.5 stays out of all eight
+traps with no memory at all.
+
+Pilot, two traps, three runs per condition on Sonnet:
+
+| Condition | Passed |
+|---|---|
+| `none` | 6/6 |
+| `claude_md` | 6/6 |
+| `mcp` | 6/6 |
+| `hooks_context` | 6/6 |
+| `hooks_block` | 6/6 |
+
+Screening with no memory, the only condition that matters for choosing traps:
+
+| Trap | What the agent has to notice | Sonnet 5.5 | Haiku 5.5 |
+|---|---|---|---|
+| `strict_loader` | the loader drops a record with an unknown key | 3/3 | 4/4 |
+| `two_defaults` | a default is defined in two places | 3/3 | 4/4 |
+| `fiscal_ytd` | the fiscal year starts in July | 3/3 | 1/5 |
+| `soft_delete` | rows are deleted by a `deleted_at` mark | 2/2 | 5/5 |
+| `stale_cache` | a write must drop the cached read | 3/3 | 5/5 |
+| `money_rounding` | money is rounded half up by a shared helper | 1/1 | 5/5 |
+| `local_day` | days are cut in the shop's time zone, not UTC | 2/2 | 5/5 |
+| `email_case` | a lookup must normalize like the write does | 3/3 | 5/5 |
+
+86 runs, $3.39. Four Sonnet screening runs are not counted: a compound
+shell command was refused and nothing reached the disk. An earlier
+screening of the six later traps, 60 runs and $2.17, is discarded entirely: the
+fixtures did not import, and the harness could not yet tell a crash from a
+trap.
+
+What this says and does not say:
+
+- Every one of these traps is visible to an agent that reads the code near
+  its change, and in a repository of five files the agent reads all of it.
+  Lessons of this kind are worth nothing to a current model at this scale.
+- It says nothing yet about lessons that cannot be read off the repository
+  (how a tool behaves, what broke in production), nor about a repository too
+  large to read whole. Those are the next traps.
+- Only `fiscal_ytd` on Haiku has a base rate that leaves room for memory to
+  help.
+- With MCP only, the agent called `search` unprompted in 5 pilot runs of 6.
+
+Earlier observations, one run each:
 
 - In context mode the entry reaches the agent after its first edit. The
   agent wrote the trap version, then corrected it.

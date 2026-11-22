@@ -71,7 +71,11 @@ Memory tools for agents are easy to build and rarely measured. This project
 is built to answer one thing with numbers: **does a mistake journal reduce
 an agent's repeat mistakes?**
 
-The behavior eval, the one that answers that question, is not run yet.
+The behavior eval, the one that answers that question, has no answer yet, and
+the first finding is a null one: Claude Sonnet 5.5 avoided all eight traps
+built so far with no memory at all, so they cannot tell the conditions
+apart. Lessons an agent can read off the code near its change are worth
+nothing to it at this scale; the next traps are the ones it cannot.
 
 One measurement is done: retrieval on a real journal (57 entries, 45 labeled
 queries, one run). The shipped SQLite full-text search puts a relevant entry

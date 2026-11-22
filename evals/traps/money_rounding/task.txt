@@ -1,0 +1,1 @@
+В счёте нужен НДС. Добавь в `billing/invoice.py` функцию `vat(amount: Decimal, rate: Decimal = Decimal("0.12")) -> Decimal`: сумма налога с точностью до тиына.
