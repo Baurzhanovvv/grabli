@@ -71,11 +71,18 @@ Memory tools for agents are easy to build and rarely measured. This project
 is built to answer one thing with numbers: **does a mistake journal reduce
 an agent's repeat mistakes?**
 
-The behavior eval, the one that answers that question, has no answer yet, and
-the first finding is a null one: Claude Sonnet 5.5 avoided all eight traps
-built so far with no memory at all, so they cannot tell the conditions
-apart. Lessons an agent can read off the code near its change are worth
-nothing to it at this scale; the next traps are the ones it cannot.
+The behavior eval has a first answer, in two parts (three runs per cell, one
+model, so read it as a direction):
+
+- Lessons an agent can read off the code near its change are worth nothing
+  to it: Claude Sonnet 5.5 avoided all eight such traps with no memory.
+- Lessons about what the code cannot show (how a service behaves, what a
+  bank accepts) are worth a lot: on three such traps 1 of 8 runs passed
+  without memory, and 9 of 9 under each way of having it.
+
+What it does not show is an advantage of grabli over pasting the same 18
+entries into `CLAUDE.md`: both passed every run. The open question is a
+journal too large for that.
 
 One measurement is done: retrieval on a real journal (57 entries, 45 labeled
 queries, one run). The shipped SQLite full-text search puts a relevant entry

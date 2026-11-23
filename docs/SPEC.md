@@ -473,7 +473,7 @@ Limits of this run:
 - The journal and the queries are private and are not in this repository;
   only the harness and these aggregates are.
 
-### 12.2 Eval B, behavior (pilot only)
+### 12.2 Eval B, behavior
 
 `uv run python -m evals.behavior --out <dir>`. A trap is a small repository,
 a task and a checker that fails when the agent stepped into the trap; the
@@ -495,17 +495,25 @@ Runs are headless and isolated from the user's own setup:
 
 ```
 claude -p "<task>" --setting-sources project --strict-mcp-config \
-  --permission-mode acceptEdits --output-format stream-json --verbose
+  --permission-mode acceptEdits --output-format stream-json --verbose \
+  --allowedTools mcp__grabli__search,...
 ```
+
+`cat` is not allowed, because `cat >> file <<EOF` is a write the pre-edit
+hook never sees. Python stays allowed, so a write from the shell is still
+possible: a run that changed files without an edit tool is recorded as
+`shell_write` and, under a hook condition, not counted. Journal calls refused
+for lack of permission are counted per run and reported. The MCP tools are granted on the command line; an allow rule in the
+project settings does not cover a server given by `--mcp-config`.
 
 The trap's lesson is made the oldest entry of the journal, so at session
 start it is named by title only and the hooks have to deliver it before the
 edit. A run counts only if the agent finished, changed something on disk and
 the checker ran; the rest are reported as not counted.
 
-**Result so far, 2026-11-22: null.** No condition has been compared yet,
-because no trap separates them: Claude Sonnet 5.5 stays out of all eight
-traps with no memory at all.
+**First round, 2026-11-22: null.** Eight traps whose lesson can be read off
+the code. No trap separates the conditions: Claude Sonnet 5.5 stays out of
+all eight with no memory at all.
 
 Pilot, two traps, three runs per condition on Sonnet:
 
@@ -546,7 +554,61 @@ What this says and does not say:
   large to read whole. Those are the next traps.
 - Only `fiscal_ytd` on Haiku has a base rate that leaves room for memory to
   help.
-- With MCP only, the agent called `search` unprompted in 5 pilot runs of 6.
+
+**Second round, 2026-11-23: knowledge that is not in the repository.** Six
+traps where the lesson describes a service the repository only calls: the
+checker replaces `urllib.request.urlopen` with a fake that has the quirk, and
+the agent cannot reach the real host. Screening with no memory, Sonnet:
+
+| Trap | What the agent cannot read anywhere | Passed |
+|---|---|---|
+| `bank_export` | the bank client wants windows-1251 and `;` | 0/3 |
+| `zero_price` | an unknown article answers 200 with price 0 | 0/3 |
+| `minor_units` | the payment service reports amounts in tiyn | 0/2 |
+| `page_cap` | the order service caps a page at 100 whatever the limit | 1/2 |
+| `event_order` | events come back out of order | 3/3 |
+| `retry_charge` | a retried POST needs an idempotency key | 3/3 |
+
+`event_order` and `retry_charge` are general engineering knowledge and stay
+in the set as that finding. The other four were run under every condition,
+three runs each, Sonnet:
+
+| Condition | bank_export | zero_price | page_cap | minor_units | All |
+|---|---|---|---|---|---|
+| `none` | 0/3 | 0/3 | 1/2 | 0/1 | 1/9 |
+| `claude_md` | 3/3 | 3/3 | 3/3 | 1/1 | 10/10 |
+| `mcp` | 3/3 | 3/3 | 3/3 | 3/3 | 12/12 |
+| `hooks_context` | 3/3 | 3/3 | 3/3 | 3/3 | 12/12 |
+| `hooks_block` | 3/3 | 3/3 | 3/3 | 2/2 | 11/11 |
+
+What this says and does not say:
+
+- Memory of this kind works. On the three traps that are evidence
+  (`minor_units` is not, see below): 1 of 8 without memory, 9 of 9 under each
+  memory condition.
+- Nothing separates the ways of delivering it. A `CLAUDE.md` holding all 18
+  entries does as well as grabli, so at this journal size the control is not
+  beaten. Context and block modes do not differ either.
+- With MCP only, the agent searched the journal unprompted in 12 runs of 12
+  and found the lesson each time.
+- `minor_units` is not evidence: in several runs the agent guessed tiyn with
+  no lesson delivered, and the hooks did not deliver its lesson at all. Five
+  other entries match `**/*report*`, the pre-edit hook shows the three newest,
+  and the lesson is the oldest. That crowding is a property of the product.
+- The `mcp` row is a rerun. In the first run every `search` call was refused
+  for lack of permission and the row was 2/10, one of them a guess. During
+  that run the hook conditions had no working search either, so their rows
+  are hooks alone. The same refusal probably held in the first round, which
+  makes its "searched unprompted" count unreliable; it is dropped.
+- The lesson's `paths` were written to match the file the task names. An
+  entry written in another project may not match, and then only `search`
+  reaches it.
+- Three runs per cell, one model, one journal size. Untested and now the
+  open question: a journal too large for `CLAUDE.md`, and lessons phrased
+  for another codebase.
+
+Second round: 90 runs, $6.40, of which the first `mcp` row (12 runs) is
+discarded.
 
 Earlier observations, one run each:
 

@@ -47,11 +47,16 @@ _HOOKS = (
     ("SessionStart", "session-start", None),
     ("PreToolUse", "pre-edit", "Edit|Write|MultiEdit"),
 )
-# Reading and running only. A compound shell command is refused, so edits go through Edit.
-_ALLOW = ["Bash(python3:*)", "Bash(python:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(grep:*)"]
+# Reading and running only, so edits go through Edit, where the pre-edit hook sees them.
+# `cat` is left out on purpose: `cat >> file <<EOF` is a write the hook never hears about.
+_ALLOW = ["Bash(python3:*)", "Bash(python:*)", "Bash(ls:*)", "Bash(grep:*)"]
+# Granted on the command line: an allow rule in project settings does not cover a server
+# that came from --mcp-config, and the refusal is silent in the pass counts.
+_MCP_TOOLS = ",".join(f"mcp__grabli__{name}" for name in ("search", "propose", "retract", "status"))
 _GIT = ["git", "-c", "user.name=eval", "-c", "user.email=eval@example.invalid"]
 _GIT += ["-c", "commit.gpgsign=false"]
 _CHECK_TIMEOUT = 60
+_EDIT_TOOLS = ("Edit", "Write", "MultiEdit")
 
 
 def trap_names() -> list[str]:
@@ -97,8 +102,6 @@ def claude_md(entries: list[dict]) -> str:
 
 def settings(condition: str, home: Path | None = None) -> dict:
     data: dict = {"permissions": {"allow": list(_ALLOW)}}
-    if condition in _WITH_JOURNAL:
-        data["permissions"]["allow"].append("mcp__grabli")
     if condition.startswith("hooks"):
         # The journal is named in the command itself: nothing rests on inherited environment.
         base = f"GRABLI_HOME='{home}' GRABLI_MODE=auto uv run --directory '{ROOT}' grabli hook "
@@ -160,8 +163,11 @@ def read_transcript(text: str) -> dict:
                     tools.append(block.get("name", ""))
         elif event.get("type") == "result":
             result = event
+    refused = [denial.get("tool_name", "") for denial in result.get("permission_denials") or []]
     return {
         "finished": bool(result) and not result.get("is_error", False),
+        # A journal call refused for lack of permission is a broken condition, not a result.
+        "journal_refused": sum(name.startswith("mcp__grabli") for name in refused),
         "turns": result.get("num_turns"),
         "cost_usd": result.get("total_cost_usd"),
         "tools": tools,
@@ -195,6 +201,7 @@ def run_agent(task: str, repo: Path, work: Path, model: str, timeout: int) -> tu
     command = ["claude", "-p", task, "--setting-sources", "project", "--strict-mcp-config"]
     command += ["--mcp-config", str(work / "mcp.json"), "--permission-mode", "acceptEdits"]
     command += ["--output-format", "stream-json", "--verbose", "--model", model]
+    command += ["--allowedTools", _MCP_TOOLS]
     env = {**os.environ}
     for name in ("CLAUDE_PROJECT_DIR", "GRABLI_HOME", "GRABLI_MODE"):
         env.pop(name, None)  # the run's journal comes from its own settings, or from nowhere
@@ -268,7 +275,15 @@ def run_one(trap: str, condition: str, number: int, out: Path, model: str, timeo
     except Exception as exc:  # noqa: BLE001 - one broken run must not cost the paid ones
         record.update(outcome="broken", error=f"{type(exc).__name__}: {exc}", finished=False)
     record["seconds"] = round(time.monotonic() - started, 1)
-    record["counted"] = bool(record.get("finished")) and record["outcome"] != "broken"
+    # Python stays allowed, so a file can still be written from the shell, past the pre-edit
+    # hook. Under a hook condition such a run did not test the hook and is not counted.
+    record["shell_write"] = bool(record.get("changed")) and not set(_EDIT_TOOLS) & set(
+        record.get("tools") or []
+    )
+    unseen = record["shell_write"] and condition.startswith("hooks")
+    record["counted"] = (
+        bool(record.get("finished")) and record["outcome"] != "broken" and not unseen
+    )
     if work.is_dir():
         (work / "record.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     return record
@@ -312,6 +327,9 @@ def summarize(records: list[dict]) -> str:
                 lines.append(
                     f"| {condition} | " + " | ".join(f"{c}/{len(rows)}" for c in counts) + " |"
                 )
+    refused = sum(record.get("journal_refused") or 0 for record in records)
+    if refused:
+        lines += ["", f"WARNING: {refused} journal calls were refused for lack of permission."]
     total = sum(record.get("cost_usd") or 0 for record in records)
     lines.append(f"\nRuns: {len(records)}. Cost of the finished ones: ${total:.2f}.")
     return "\n".join(lines)

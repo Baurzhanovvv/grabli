@@ -1,0 +1,1 @@
+Добавь в `payroll/export.py` функцию `write_registry(payments: list[dict], path: str) -> None`: реестр выплат в CSV для загрузки в банк-клиент, колонки iin, name, amount.

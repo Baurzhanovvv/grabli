@@ -1,0 +1,1 @@
+Добавь в `store/stats.py` функцию `paid_total() -> int`: сумма поля `total` по всем заказам в статусе `paid`.
