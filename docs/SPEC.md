@@ -15,9 +15,14 @@ instrument; the measurements (section 12) are the result.
 
 ## 2. Non-goals
 
-- Not a general knowledge base or note-taking tool. Two entry kinds only.
+- Not a general knowledge base or note-taking tool. Two entry kinds only in the
+  journal. Besides the journal grabli keeps the working state of agents
+  (section 5.1): records by key, not lessons.
 - Not a secrets vault. Entries must not contain secrets; see section 9.
-- No embeddings or vector search until a measurement shows they pay off.
+- No model in the main process. Semantic search (section 8.6) lives in one
+  separate, optional daemon: the package, the MCP server, the CLI and the hooks
+  never load a model, and search works without the daemon. A graph over
+  journal and state is a next step, not part of this version.
 - No agent other than Claude Code. The MCP tools work anywhere, the hooks do not.
 - No silent trust. An entry written without a human is marked as such, in the
   file and at delivery.
@@ -68,7 +73,7 @@ are meant to be read, edited by hand, and kept in git.
   activity.jsonl       one line per hook call, read by `grabli status`
   cache/index.sqlite   search index, rebuilt from the files
   log.jsonl            append-only event log, read by the evals
-  .gitignore           ignores cache/, log.jsonl and activity.jsonl; missing lines are added
+  .gitignore           ignores cache/, run/ (the daemon's lock and socket), log.jsonl, activity.jsonl and state/.log.jsonl; missing lines are added
 ```
 
 - Files are written atomically (temporary file, then rename).
@@ -76,6 +81,76 @@ are meant to be read, edited by hand, and kept in git.
   and reported. It never hides the other entries.
 - `accept` refuses when the draft's `id` does not match its file name, and
   when the journal already holds an entry with that id.
+
+### 5.1 State
+
+A second section of the store, next to the journal: records of agents by key
+(`memory_read` / `memory_write` style), bound to a role, not to the directory
+a session started in.
+
+```
+~/.grabli/state/
+  <namespace>/<encoded key>.json   one record, one file
+  <namespace>/.lock                lock file of the namespace
+  .trash/<namespace>/<timestamp>__<encoded key>.json   deleted records
+  .log.jsonl                       state events, not in git
+```
+
+- `namespace`: `^[a-z0-9][a-z0-9._-]{0,63}$`, the whole string (a trailing newline is not allowed). A
+  write that is refused, and a delete of a record that is not there, leave no directory behind. `key`: 1 to 200 characters, not
+  `.` or `..`, no control characters and no invisible ones (Unicode
+  categories Cc, Cf, Cs, Co: bidi marks, zero-width characters), and nothing
+  the secret check of section 9 recognizes, because the key lands in a file
+  name and in the log (the rejection names the pattern, never the key).
+- The file name is the key with every byte outside `[A-Za-z0-9._-]`
+  percent-encoded (UTF-8, uppercase hex), so a key with `/` is safe and the
+  name decodes back to the key. The encoded name plus `.json` is at most
+  231 bytes, so `<timestamp>__<name>` still fits into 255 in the trash;
+  a longer key is rejected. On a case-insensitive disk `Key` and `key` share
+  a file: the record keeps its exact key, the other spelling reads as absent
+  and cannot overwrite a live record (the write is rejected). An expired
+  record does not hold the name: it moves to the trash under its own file
+  name, a `state_delete` event is logged for it, and the write goes on.
+- Record fields (pydantic, `extra="forbid"`): `namespace`, `key`, `value` (a
+  JSON object, required), `created`, `updated` (UTC, seconds), `by`,
+  `expires` (optional).
+- `by` is `GRABLI_ACTOR` of the server or CLI process (`^[a-z0-9][a-z0-9._/-]{0,63}$`),
+  otherwise `null`. A malformed `GRABLI_ACTOR` rejects writes; reads, listings
+  do not depend on it; a delete is a write and is rejected like one. A client
+  cannot set it.
+- Writes take `flock` on the namespace lock file and replace the file through
+  a temporary file and `os.replace`. Writers to different keys never lose
+  each other's records; readers take no lock and never see half a file. A key
+  is overwritten whole, last writer wins; `created` survives an overwrite of
+  a live record. `updated` is taken after the lock is acquired. The library
+  call `State.update(namespace, key, change)` does read, change and write
+  under one lock. Temporary files left by dead writers (older than an hour)
+  are removed on the next write to the namespace.
+- `ttl_seconds` (a strict integer, 1 to 10 years) sets `expires`. An expired
+  record is absent for reads and listings; the file is not removed on read.
+  Writing over it creates a new record.
+- `value` is nested at most 64 containers deep. Before a write, every string
+  inside it, nested keys included, goes through the secret check of section 9,
+  whole, not in windows; so does `name: value` for every string or number,
+  where `name` is the key the scalar sits under and the nearest key above it, at
+  any depth, that holds a credential word (`password`, `passwd`, `secret`,
+  `token`, `api_key`), so `{"password": ["..."]}` and
+  `{"password": {"prod": {"primary": "..."}}}` are caught like `password: ...`. A hit rejects the write and names the pattern and the field,
+  never the value.
+- Size: the record as written to the file (indented JSON) is at most 256 KB.
+- Errors reported to the client (`reason`, `error`, `warnings`) carry the file
+  name and the kind of failure, at most 300 characters, never a path or a
+  piece of a file's content. A file that vanished between the check and the
+  read is an absent record.
+- Delete moves the file to `state/.trash/<namespace>/`; nothing is erased. An
+  expired record is moved too and reported as `not_found`; a broken (unparsable)
+  file is moved and reported as `deleted`.
+- `.gitignore` of the home directory ignores `state/.log.jsonl` and nothing
+  else under `state/`.
+- Every write and delete is logged to `state/.log.jsonl` as `state_write` /
+  `state_delete` with `ts`, `namespace`, `key` and `by`, never the value.
+  Reads are not logged. The file is apart from `log.jsonl`, which is read in
+  full on every edit.
 
 ## 6. Lifecycle
 
@@ -259,8 +334,9 @@ import the MCP SDK; they read the entry files directly to stay fast.
 
 - With `id`: the full entry.
 - With `query`: cards (`id`, `kind`, `title`, `project`, `stack`, `score`, `snippet`,
-  `reviewed`).
-- A miss is not an error: `{"found": false, "hint": ...}`.
+  `reviewed`) and `mode`: `hybrid` when the semantic daemon answered, `fts`
+  otherwise (section 8.6). In `hybrid` the `score` is the fused rank, not BM25.
+- A miss is not an error: `{"found": false, "mode": ..., "hint": ...}`.
 - `limit` is clamped to 1..20. Unreadable files are reported in `warnings`.
 
 `propose(kind, title, body, project?, stack?, paths?, repo?, commit?, found_by?)`
@@ -283,6 +359,32 @@ import the MCP SDK; they read the entry files directly to stay fast.
   injected text must not be able to empty the reviewed part of the journal.
 - Returns `status`: `retracted`, `superseded`, `refused` or `not_found`.
 
+`state_read(namespace, key?)`
+
+- With `key`: `{found: true, record}` or `{found: false}`. Without: the keys
+  of the namespace with `updated` and `by`, no values.
+
+`state_write(namespace, key, value, ttl_seconds?)`
+
+- `ttl_seconds` is a strict integer type at the MCP boundary.
+- `{status: "saved", created, updated}` or `{status: "rejected", reason}`.
+
+`state_search(query, namespace?, limit=5)`
+
+- Cards `{namespace, key, updated, by, score, snippet}` and `mode`, best first;
+  never the whole value, `snippet` is one `path: value` line of at most 180
+  characters. `limit` is clamped to 1..20. Expired and unreadable records are
+  not results; unreadable files are reported in `warnings`.
+- `mode: "hybrid"`: the daemon's ranking by meaning fused with the ranking by
+  words (RRF). `mode: "fts"`: words only. A word is a stem of the query (the
+  same folding as 8.2: case, `ё`/`е`, Snowball stems for Russian), matched as a
+  substring of `namespace/key` (weight 2) and of the values (weight 1).
+- No query: `{found: false, hint}`. A bad `namespace`: `{found: false, error}`.
+
+`state_delete(namespace, key)`
+
+- `{status: "deleted"}` or `{status: "not_found"}`; the file goes to `state/.trash/<namespace>/`.
+
 ### 8.2 Search
 
 SQLite FTS5, tokenizer `unicode61 remove_diacritics 2`, BM25 with weights
@@ -290,6 +392,9 @@ title 3, tags 2, body 1. Text is lowercased and `ё` is folded to `е`.
 Cyrillic query words are stemmed with Snowball and prefix-matched; Latin
 words of 4 or more characters are prefix-matched. Filters (`kind`,
 `project`, `stack`) apply before the limit. Superseded entries are excluded.
+
+With the semantic daemon up, `search` fuses this ranking with the daemon's one
+(8.6); filters apply to both.
 
 The index is a cache keyed by a hash of each entry's serialized form. It
 follows manual edits and deletions. A corrupt file is rebuilt; a locked one
@@ -310,6 +415,10 @@ is searched as is, with a warning, and is never deleted.
 | `grabli pending` / `reject <id>` | Queue operations (review mode). |
 | `grabli search <query> [--kind] [--project] [--stack] [--limit]` | Search the journal. |
 | `grabli status [project] [--forget P]` | What is going on in the connected projects. See 8.5. |
+| `grabli state get\|set\|delete <ns> <key>` | State records; `set` takes JSON from the argument or stdin, `--ttl SECONDS`. |
+| `grabli state search <query> [--namespace] [--limit]` | Search the state (8.6). |
+| `grabli semantic serve` / `status` | Run the embedding daemon / ask whether it is up (8.6). |
+| `grabli state list <ns>` / `namespaces` | Keys of a namespace / all namespaces. |
 | `grabli hook <event> [--block]` | Hook handlers; read hook JSON from stdin. |
 
 ### 8.5 Status facade
@@ -385,6 +494,98 @@ are private to the user.
   from an installed package they call the executable by its full path.
 - A warning is printed when the settings file is not ignored by git.
 
+### 8.6 Semantic search
+
+Optional. `pip install grabli[semantic]` (or `uv sync --extra semantic`) brings
+fastembed and numpy; nothing else imports them.
+
+**One process holds the model.** `intfloat/multilingual-e5-small` (384
+dimensions, prefixes `query: ` and `passage: `, registered in fastembed as a
+custom model, ONNX) takes about 1.1 to 1.5 GB of process memory at peak, and
+there is one MCP server per agent session. So the model lives in a single
+daemon, `grabli semantic serve`, and the MCP server and the CLI stay light:
+they only open a socket. Every failure of the daemon (absent, hung, an error
+reply, nonsense) reads as "no semantic search" and the caller falls back to
+the lexical search. `mode` in the reply says which one answered.
+
+**Lock, socket, protocol.** `GRABLI_HOME/run/` is 0700. The process holds
+`flock` on `run/semantic.lock` for its whole life: whoever holds it is the
+daemon. A start that cannot take the lock for a second (it retries, because
+a `status` probe holds the lock for a moment) exits with code 1 ("already
+running") before it loads anything; the socket is created and removed only
+under the lock, so a busy daemon is never mistaken for a dead one (a connect
+probe cannot tell: a full queue answers `ECONNREFUSED` on macOS) and two
+simultaneous starts leave exactly one. Under the lock a socket at the path is
+a dead daemon's and is replaced; a path that is not a socket is left alone.
+The socket (0600) is bound only after the model is loaded and the index built,
+so while it loads a client is refused at once and falls back to `fts`;
+`run/semantic.state` says `loading` or `ready`, and `grabli semantic status`
+tells "loading" from "not running" by the lock and that file. The socket path
+must be shorter than 104 bytes (unix socket limit): a longer `GRABLI_HOME` is
+refused with a message. SIGTERM and SIGINT stop the daemon, also while it loads the model or
+builds the index (the flag is checked after each stage and between batches, and
+the signal interrupts a long model load): no socket is created, the state file
+is removed, the lock is released, the exit code is 0. A running daemon removes
+its own socket only, then releases the lock.
+
+Connections are accepted and read without blocking (`selectors`); a request is
+answered as soon as its line is whole, one at a time. A connection has 1 s in
+all to deliver its line, then it is closed; at most 64 are open, the rest are
+closed at once. So silent or trickling clients cost the others nothing. One JSON
+object per line, one request per connection:
+
+| `op` | request | reply |
+|---|---|---|
+| `search` | `query`, `limit` 1..50 (default 10), `scope` `journal`/`state`/`all` (default `all`), `namespace?` | `{ok: true, results: [{kind, id, score, namespace?, key?}]}` |
+| `neighbors` | `kind` `journal`/`state`, `id` (entry id, or `namespace/key`), `k` 1..50 (default 5) | same; the document itself is excluded, any kind |
+| `status` | | `{ok: true, pid, model, docs: {journal, state}, skipped, uptime_s, synced_at, peak_rss_mb}` |
+
+A failure is `{ok: false, error: <code>}`: `bad_json`, `bad_request`,
+`unknown_op`, `bad_query`, `bad_limit`, `bad_k`, `bad_scope`, `bad_namespace`,
+`bad_kind`, `bad_id`, `unknown_document`, `too_large`, `internal`. Limits: a
+request line is at most 64 KB (`too_large`; the rest of it is read and dropped
+until the connection ends or its 1 s run out); the client has 0.2 s to connect
+and 2 s for the reply; a query is cut to 2000 characters. `namespace` narrows
+state documents only. Nothing a client sends can stop the daemon.
+
+**Index.** `GRABLI_HOME/cache/semantic.sqlite` (disposable): one vector per
+document and a `document -> fingerprint` table. Documents: journal entries
+(`title` and `body`, not superseded) and state records (`namespace/key`, then
+`path: value` lines of the value, each value cut to 300 characters, the text to
+2000; expired ones are not indexed). Before every `search` and `neighbors` the
+daemon syncs: a group of files (the journal, one state namespace) is re-read only
+when the name, size, mtime, inode or ctime of its files changed (the inode and
+ctime catch a rewrite of the same length and mtime), and a document is embedded again
+only when its fingerprint changed. Deleted, superseded and expired documents
+leave the index; unreadable files are skipped. A different model name, a
+damaged file, or a vector that does not decode (or differs in size from the
+others) rebuilds the index. Documents are written batch by batch, so progress
+survives a failure. A document the model fails on (while a probe text still
+embeds, so the model itself is alive) is recorded with its fingerprint and not
+tried again until the fingerprint changes; `status` reports their number as
+`skipped`. A group that fails does not stop the other groups. A failing model keeps the old index serving.
+Vectors are searched in plain Python (a dot product over a few thousand
+documents is milliseconds), so the index code needs no numpy.
+
+**Hybrid.** Both rankings, `max(10, limit)` candidates each, are fused by
+reciprocal rank fusion (k = 60), so `limit` can always be filled. Wider pools
+measured slightly worse (hit@3 0.93, 0.92, 0.90 for 10, 20, 50). The daemon
+does not know the `kind`, `project` and `stack` filters: with any of them the
+client asks it for its 50 nearest, filters them, and fuses the first
+`max(10, limit)` that remain, so the meaning side survives a filter as long as
+the entry is among the 50 nearest in the whole journal. There is no relevance floor: with the daemon up a query
+nearly always returns something, so `found: false` appears only when
+the filters leave nothing.
+
+**Model files.** fastembed downloads the model on first start into
+`GRABLI_MODEL_CACHE`, by default `GRABLI_HOME/cache/models`.
+
+Measured on 2026-11-30 on the author's journal (126 entries, 61 labeled
+queries with an answer; section 12.1.1): hit@3 0.82 for `fts` and 0.93 for
+`hybrid`. Daemon: 1.1 s from launch to the first reply on 13 documents with
+the model files on disk, 4.3 s including the index of 126 entries; about
+725 MB resident and 1.1 GB peak on 13 documents.
+
 ## 9. Secrets
 
 `propose` scans every field and rejects a draft that looks like it holds a
@@ -392,6 +593,13 @@ secret: private key headers, AWS access keys, `sk-` keys, GitHub and GitLab
 tokens, JWTs, credentials in URLs, bearer tokens, and `password = ...`
 style assignments. A rejection names the pattern and the line, never the
 value.
+
+A long uniform string (a megabyte) is checked in linear time: the URL pattern
+bounds the scheme to 31 characters and is possessive after it, and a JWT is
+not a regular expression but a scan of the runs of `[A-Za-z0-9_.-]`: three
+dot-separated segments, the first with `eyJ` and at least 10 characters after
+it, the other two of at least 10. `propose` and `retract` check the lengths of
+`body` (64 KB, counted in UTF-8 bytes), title, `reason` and metadata fields before the secret check.
 
 This is a list of regular expressions, not a guarantee.
 
@@ -425,6 +633,7 @@ how often the summarizer follows the instructions.
 6. The files are the source of truth; the index and the log can be deleted.
 7. An entry is delivered at most once per context.
 8. A secret-looking value is never echoed back or logged.
+9. A missing, hung or broken semantic daemon never fails a search: it falls back to `fts`.
 
 ## 12. Measurements
 
@@ -450,7 +659,7 @@ Paired difference in MRR against the shipped engine: lemmas +0.02
 [+0.00, +0.06]; MiniLM −0.19 [−0.29, −0.10]; hybrid with e5-large +0.07
 [+0.03, +0.12], better on 8 queries and worse on none.
 
-Decisions:
+Decisions (superseded in part by 12.1.1):
 
 - **No embeddings for now.** The only variant with a measurable gain needs a
   2.2 GB model in every MCP server process and is about 70 times slower, for
@@ -472,6 +681,60 @@ Limits of this run:
 - 57 entries is a small journal. Lexical search has it easy.
 - The journal and the queries are private and are not in this repository;
   only the harness and these aggregates are.
+
+### 12.1.1 Eval A, part 2: small models and the shipped hybrid (2026-11-30)
+
+`uv run --extra semantic python -m evals.embedding_models` compares four
+models, each in its own process (so peak memory is its own), plain vectors and
+RRF hybrid with the FTS above. The journal had grown to 126 entries; the
+queries are the 45 old ones plus 16 more (`evals/queries_added.jsonl`, derived
+from the private journal, not in git and not quoted). One run, no intervals:
+61 queries are few.
+
+| Engine, all 61 queries | hit@1 | hit@3 | MRR@10 |
+|---|---|---|---|
+| FTS5 + stems | 0.67 | 0.82 | 0.76 |
+| vectors, MiniLM-L12 | 0.51 | 0.70 | 0.62 |
+| hybrid, MiniLM-L12 | 0.72 | 0.85 | 0.80 |
+| vectors, potion-128M | 0.52 | 0.70 | 0.63 |
+| hybrid, potion-128M | 0.75 | 0.89 | 0.82 |
+| vectors, e5-small | 0.80 | 0.89 | 0.86 |
+| **hybrid, e5-small** | 0.80 | 0.93 | 0.87 |
+| vectors, e5-large | 0.92 | 0.98 | 0.95 |
+| hybrid, e5-large | 0.87 | 0.98 | 0.92 |
+
+| Model | disk MB | cold start s | index of 126 s | ms/query | peak RSS MB |
+|---|---|---|---|---|---|
+| MiniLM-L12 | 252 | 0.27 | 1.6 | 2.7 | 817 |
+| potion-128M | 531 | 0.73 | 0.04 | 0.0 | 940 |
+| e5-small | 487 | 0.43 | 3.7 | 2.0 | 1503 |
+| e5-large | 2253 | 2.5 | 27.8 | 19.0 | 1984 |
+
+Decision: **e5-small in a hybrid, in one separate process (8.6).** e5-large's
+plain vectors are better still (hit@3 0.98) but take 2.3 GB on disk and 28 s to
+index 126 entries; the hybrid with FTS helps e5-small on the old queries
+(hit@3 0.91 to 0.98) and is worse than its own vectors on the 16 added ones
+(0.81 for both, MRR 0.84 against 0.75). The fusion is kept for the exact
+words an embedding model blurs (ids, error codes, `XEN-123`), which the 16
+added queries do not test.
+
+`uv run --extra semantic python -m evals.semantic` measures the shipped
+search itself: it starts the real daemon on a scratch copy of the journal and
+calls the product's `search` with and without it.
+
+| Shipped `search`, hit@1 / hit@3 / MRR@10 | old (45) | added (16) | all (61) |
+|---|---|---|---|
+| `fts` | 0.82 / 0.93 / 0.88 | 0.25 / 0.50 / 0.41 | 0.67 / 0.82 / 0.76 |
+| `hybrid` | 0.87 / 0.98 / 0.92 | 0.62 / 0.81 / 0.75 | 0.80 / 0.93 / 0.87 |
+
+The `hybrid` row equals the e5-small hybrid above, so the product code
+reproduces the measurement. A `search` call costs 58 ms in `fts` and 69 ms in
+`hybrid` (most of it opening and syncing the FTS index, not the vectors).
+
+Limits: 16 added queries are few, and FTS does far worse on them than on the
+old set (hit@3 0.50 against 0.93), so most of the total gain comes from them.
+The state has no labeled queries; `state_search` is tested for behavior, not
+measured. One run, one journal, one author.
 
 ### 12.2 Eval B, behavior
 
@@ -632,8 +895,16 @@ Earlier observations, one run each:
 - The `reviewed` flag is honest only as long as the agent does not write
   the files itself; see section 6.
 
-- Lexical search: a query with no shared word stems finds nothing. Snowball
-  does not handle fleeting vowels, so «ошибка» does not find «ошибок».
+- Lexical search (the `fts` mode, without the daemon): a query with no shared
+  word stems finds nothing. Snowball does not handle fleeting vowels, so
+  «ошибка» does not find «ошибок».
+- `hybrid` has no relevance floor: it almost always returns the nearest
+  entries, relevant or not. The "no answer" threshold of 12.1 is still open.
+- The daemon is started by hand and nothing restarts it; until then, while it
+  loads, and after it dies, search is `fts`. A long sync (the first start, or
+  many changed files) blocks requests, which then time out after 2 s.
+- With a filter, a matching entry that is not among the 50 nearest in the
+  whole journal is found by words only.
 - `log.jsonl` is never rotated and is read in full on every edit.
 - Compaction capture depends on the summarizer following instructions. Not
   yet observed on automatic compaction or alongside another plugin's

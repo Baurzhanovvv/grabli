@@ -11,3 +11,6 @@ wheels/
 
 # Session notes: name other private projects
 .claude/memory/
+
+# Queries derived from the private journal: never committed or quoted
+evals/queries_added.jsonl

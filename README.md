@@ -84,12 +84,13 @@ What it does not show is an advantage of grabli over pasting the same 18
 entries into `CLAUDE.md`: both passed every run. The open question is a
 journal too large for that.
 
-One measurement is done: retrieval on a real journal (57 entries, 45 labeled
-queries, one run). The shipped SQLite full-text search puts a relevant entry
-in the top 3 for 96% of queries. A small embedding model is clearly worse. A
-2.2 GB one in a hybrid is measurably better, by two queries out of 45, at 70
-times the latency, so it is not shipped. The queries are synthetic and the
-set is small; intervals and limits are in
+Retrieval is measured on a real journal (one run, synthetic queries, small
+sets). On 57 entries and 45 queries the SQLite full-text search puts a
+relevant entry in the top 3 for 96% of queries, and a 2.2 GB embedding model
+added two queries out of 45, which was not worth it. On the journal's 126
+entries and 61 queries a small model (e5-small) fused with the full-text
+search lifts hit@3 from 0.82 to 0.93, so it ships as an optional daemon, see
+[Semantic search](#semantic-search). Intervals and limits are in
 [docs/SPEC.md](docs/SPEC.md#12-measurements). It measures the `search` tool,
 not the hooks, which deliver by stack and file path without any search.
 
@@ -140,12 +141,67 @@ Or just tell the agent: *"log this mistake in grabli"*.
 | `grabli mode [auto\|review]` | Write straight to the journal (default) or through a review queue |
 | `grabli status [project]` | Activity, current work and next steps of every connected project |
 | `grabli search <query>` | Search the journal |
-| `grabli serve` | MCP server: `search`, `propose`, `retract`, `status` |
+| `grabli state get\|set\|list\|delete\|namespaces` | Agent state records |
+| `grabli state search <query>` | Search the state by words and, with the daemon, by meaning |
+| `grabli semantic serve` / `status` | Run the optional embedding daemon / check it |
+| `grabli serve` | MCP server: `search`, `propose`, `retract`, `status`, `state_*` (incl. `state_search`) |
 | `grabli hook <event>` | Hook handlers, called by Claude Code |
 
 The journal lives in `~/.grabli` (`GRABLI_HOME` changes that) as plain
 Markdown files. Edit them by hand, keep them in git; the search index
 rebuilds itself.
+
+## Agent state
+
+Next to the journal grabli keeps working state: records by key in a
+namespace, one JSON file each under `~/.grabli/state/`. It is tied to a role
+(`GRABLI_ACTOR`), not to the directory a session started in, and concurrent
+writers to one namespace do not overwrite each other's keys.
+
+```bash
+export GRABLI_ACTOR=xentra/pm
+uv run grabli state set pm pm.state '{"focus": "XEN-123"}' --ttl 86400
+uv run grabli state get pm pm.state
+uv run grabli state list pm
+uv run grabli state delete pm pm.state     # moves to state/.trash/
+```
+
+MCP tools: `state_read`, `state_write`, `state_delete`. Values are JSON
+objects up to 256 KB, checked for secrets; deleted records go to
+`state/.trash/`. Details in [docs/SPEC.md](docs/SPEC.md#51-state).
+
+## Semantic search
+
+Optional. Without it everything works as before: `search` and `state_search`
+look for words (`"mode": "fts"` in the reply). With it they also look for
+meaning and fuse the two rankings (`"mode": "hybrid"`), so a query with no
+shared words still finds the entry.
+
+The model (multilingual-e5-small, 1.1 to 1.5 GB of memory at peak) cannot live
+in every MCP server, and there is one per agent session. It lives in a single
+daemon; the MCP server and the CLI only talk to it over a unix socket
+(`~/.grabli/run/semantic.sock`, owner only).
+
+```bash
+uv sync --extra semantic            # fastembed and numpy; only the daemon uses them
+uv run grabli semantic serve        # in its own terminal or tmux; Ctrl-C stops it
+uv run grabli semantic status       # from anywhere: is it up, how many documents
+uv run grabli state search "who is blocked on access rights"
+```
+
+The first start downloads the model (about 500 MB) into
+`~/.grabli/cache/models` (`GRABLI_MODEL_CACHE` changes that) and indexes the
+journal and the state, a few seconds for a hundred entries; later starts take
+about a second plus the changed files. The index (`cache/semantic.sqlite`)
+follows edits, deletions and expiry on its own.
+
+While the model loads the socket does not exist yet, so search does not wait for
+it; `grabli semantic status` says "loading". A second `serve` exits at once.
+
+**Nothing starts the daemon for you.** If it is not running, was killed, or
+takes more than 2 seconds to answer, search silently falls back to words and
+says so in `mode`. In `hybrid` mode `score` is a fused rank, not BM25, and
+there is no relevance floor: a query always returns the nearest entries.
 
 ## Design choices
 
@@ -153,8 +209,9 @@ rebuilds itself.
   be deleted at any time.
 - **Two entry kinds, not a knowledge base.** `mistake` and `decision`.
 - **Nothing is deleted.** A removed or retracted entry moves to `retracted/`.
-- **No embeddings.** Search is SQLite FTS5 with BM25 and Russian stemming.
-  The retrieval eval did not show a gain worth a 2.2 GB model.
+- **Words first, meaning optional.** Search is SQLite FTS5 with BM25 and
+  Russian stemming. Embeddings are a separate daemon that the rest never
+  imports and never needs.
 - **Broken memory never breaks work.** A failing hook exits 0 and logs the error.
 - **Every delivery is logged**, so the evals read what actually happened.
 
@@ -166,7 +223,8 @@ rebuilds itself.
   instructions, and unreviewed ones are labelled, but that is mitigation, not
   prevention. For untrusted code run `grabli mode review`: proposals then
   wait in a queue for `grabli review`.
-- Search is lexical. A query with no shared word stems finds nothing.
+- Without the daemon search is lexical: a query with no shared word stems
+  finds nothing.
 - The secret check on proposed entries is a list of regular expressions, not a guarantee.
 - Compaction capture depends on the summarizer following instructions.
   It has been observed working once, on a manual `/compact`.

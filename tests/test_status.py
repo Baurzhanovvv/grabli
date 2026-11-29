@@ -175,7 +175,7 @@ def test_existing_gitignore_learns_to_ignore_the_activity_file(tmp_path, monkeyp
     Store(home).activity("install", tmp_path)
     assert (home / ".gitignore").read_text(
         encoding="utf-8"
-    ) == "cache/\nlog.jsonl\nactivity.jsonl\n"
+    ) == "cache/\nlog.jsonl\nrun/\nactivity.jsonl\nstate/.log.jsonl\n"
 
 
 def test_worktree_with_a_relative_pointer(tmp_path):

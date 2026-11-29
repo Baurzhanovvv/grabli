@@ -11,10 +11,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import hooks, install, status
+from . import hooks, install, semantic_cli, state_cli, status
 from .context import project_root, repo_root
 from .index import Index
 from .models import EntryError, dump
+from .semantic import SemanticError
+from .state import StateError
 from .store import MODES, Store, mode
 
 
@@ -49,7 +51,7 @@ def _serve(_: argparse.Namespace) -> int:
 
 def _search(args: argparse.Namespace) -> int:
     with Index(Store()) as index:
-        hits = index.search(
+        hits, mode = index.find(
             args.query,
             kind=args.kind,
             project=args.project,
@@ -57,6 +59,8 @@ def _search(args: argparse.Namespace) -> int:
             limit=max(1, args.limit),
         )
         _warn(index.errors)
+    if mode == "hybrid":
+        print("режим: hybrid (слова и смысл)", file=sys.stderr)
     if not hits:
         print("Ничего не найдено.")
         return 0
@@ -308,12 +312,14 @@ def _parser() -> argparse.ArgumentParser:
         "review", help="разобрать по одному: очередь и записи, сделанные без человека"
     ).set_defaults(run=_review)
 
-    state = commands.add_parser(
+    progress = commands.add_parser(
         "status", help="что происходит в подключённых проектах: активность, сейчас, дальше"
     )
-    state.add_argument("project", nargs="?", help="подробно по одному проекту")
-    state.add_argument("--forget", metavar="PROJECT", help="убрать проект из списка")
-    state.set_defaults(run=_status)
+    progress.add_argument("project", nargs="?", help="подробно по одному проекту")
+    progress.add_argument("--forget", metavar="PROJECT", help="убрать проект из списка")
+    progress.set_defaults(run=_status)
+    state_cli.add_parser(commands)
+    semantic_cli.add_parser(commands)
 
     recent = commands.add_parser("recent", help="последние записи журнала")
     recent.add_argument("--limit", type=int, default=10)
@@ -364,6 +370,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.run(args)
-    except (EntryError, install.InstallError, sqlite3.Error, OSError) as exc:
+    except (
+        EntryError,
+        StateError,
+        SemanticError,
+        install.InstallError,
+        sqlite3.Error,
+        OSError,
+    ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1

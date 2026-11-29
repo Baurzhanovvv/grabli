@@ -159,9 +159,18 @@ def test_hook_never_fails_the_session_and_records_the_error(store, event):
 # --- MCP tools ------------------------------------------------------------
 
 
-def test_server_exposes_exactly_four_tools(store):
+def test_server_exposes_exactly_the_known_tools(store):
     tools = asyncio.run(build_server(store).list_tools())
-    assert {tool.name for tool in tools} == {"search", "propose", "retract", "status"}
+    assert {tool.name for tool in tools} == {
+        "search",
+        "propose",
+        "retract",
+        "status",
+        "state_read",
+        "state_write",
+        "state_search",
+        "state_delete",
+    }
     assert all(tool.description for tool in tools)
 
 

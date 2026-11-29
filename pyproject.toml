@@ -15,6 +15,14 @@ dependencies = [
     "snowballstemmer>=3.1.1",
 ]
 
+[project.optional-dependencies]
+# The embedding daemon only (`grabli semantic serve`). The package, the MCP server and the
+# hooks never import these; without them search is lexical, as before.
+semantic = [
+    "fastembed>=0.9.1",
+    "numpy>=2.5.5",
+]
+
 [project.scripts]
 grabli = "grabli.cli:main"
 
@@ -42,4 +50,6 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real_model: loads the real embedding model (needs the `semantic` extra)"]
+addopts = "-m 'not real_model'"
 pythonpath = ["."]  # tests import the eval harness in evals/

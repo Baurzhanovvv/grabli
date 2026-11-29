@@ -10,11 +10,13 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import snowballstemmer
 
+from . import semantic
 from .models import Entry, dump
+from .semantic import POOL, rrf
 from .store import Store
 
 SCHEMA_VERSION = 2
@@ -186,16 +188,52 @@ class Index:
         project: str | None = None,
         stack: list[str] | None = None,
         limit: int = 5,
+        semantic: list[str] | None = None,
     ) -> list[Hit]:
+        """Lexical hits; with `semantic` (entry ids nearest in meaning) the two are fused by RRF."""
         terms = tokens(query)
-        if not terms:
-            return []
-        sql = (
-            "SELECT m.id, m.kind, m.title, m.project, m.stack, m.body, m.reviewed, "
-            "bm25(fts, 0.0, 3.0, 2.0, 1.0) AS rank "
-            "FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ? AND m.superseded = 0"
+        if semantic is None:
+            return self._lexical(terms, kind, project, stack, max(1, limit))
+        pool = max(POOL, limit)  # a pool smaller than `limit` could never fill it
+        lexical = self._lexical(terms, kind, project, stack, pool)
+        dense = self._by_ids(semantic, terms, kind, project, stack)[:pool]
+        known = {hit.id: hit for hit in [*dense, *lexical]}
+        fused = rrf([[h.id for h in lexical], [h.id for h in dense]])
+        return [replace(known[i], score=score) for i, score in fused[: max(1, limit)]]
+
+    def find(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        project: str | None = None,
+        stack: list[str] | None = None,
+        limit: int = 5,
+    ) -> tuple[list[Hit], str]:
+        """`search` through the daemon when one answers: (hits, "hybrid"), else (hits, "fts")."""
+        # With filters the daemon cannot know which of its documents pass them: ask for the most
+        # it gives and let `search` filter, or the meaning side is lost to other projects' entries.
+        wanted = (
+            semantic.LIMIT_MAX
+            if any((kind, project, stack))
+            else min(max(POOL, limit), semantic.LIMIT_MAX)
         )
-        params: list[object] = [_match_expression(terms)]
+        nearest = semantic.search(self.store.root, query, scope="journal", limit=wanted)
+        ids = [item["id"] for item in nearest or [] if isinstance(item.get("id"), str)]
+        hits = self.search(
+            query,
+            kind=kind,
+            project=project,
+            stack=stack,
+            limit=limit,
+            semantic=None if nearest is None else ids,
+        )
+        return hits, "fts" if nearest is None else "hybrid"
+
+    def _where(
+        self, kind: str | None, project: str | None, stack: list[str] | None
+    ) -> tuple[str, list[object]]:
+        sql, params = "", []
         if kind:
             sql += " AND m.kind = ?"
             params.append(kind)
@@ -208,31 +246,59 @@ class Index:
             marks = ", ".join("?" for _ in wanted)
             sql += f" AND EXISTS (SELECT 1 FROM json_each(m.stack) WHERE value IN ({marks}))"
             params.extend(wanted)
-        sql += " ORDER BY rank LIMIT ?"
-        params.append(max(1, limit))
+        return sql, params
 
-        hits: list[Hit] = []
-        for (
-            entry_id,
-            entry_kind,
-            title,
-            entry_project,
-            stack_json,
-            body,
-            reviewed,
-            rank,
-        ) in self.db.execute(sql, params):
-            entry_stack = json.loads(stack_json)
-            hits.append(
-                Hit(
-                    id=entry_id,
-                    kind=entry_kind,
-                    title=title,
-                    project=entry_project,
-                    stack=entry_stack,
-                    score=-rank,
-                    snippet=_snippet(body, terms),
-                    reviewed=bool(reviewed),
-                )
-            )
-        return hits
+    def _lexical(
+        self,
+        terms: list[str],
+        kind: str | None,
+        project: str | None,
+        stack: list[str] | None,
+        limit: int,
+    ) -> list[Hit]:
+        if not terms:
+            return []
+        sql = (
+            "SELECT m.id, m.kind, m.title, m.project, m.stack, m.body, m.reviewed, "
+            "bm25(fts, 0.0, 3.0, 2.0, 1.0) AS rank "
+            "FROM fts JOIN meta m ON m.id = fts.id WHERE fts MATCH ? AND m.superseded = 0"
+        )
+        where, params = self._where(kind, project, stack)
+        rows = self.db.execute(
+            sql + where + " ORDER BY rank LIMIT ?", [_match_expression(terms), *params, limit]
+        )
+        return [_hit(row[:7], terms, -row[7]) for row in rows]
+
+    def _by_ids(
+        self,
+        ids: list[str],
+        terms: list[str],
+        kind: str | None,
+        project: str | None,
+        stack: list[str] | None,
+    ) -> list[Hit]:
+        """Cards for the ids the daemon named, in its order, minus what filters drop."""
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        sql = (
+            "SELECT m.id, m.kind, m.title, m.project, m.stack, m.body, m.reviewed "
+            f"FROM meta m WHERE m.id IN ({marks}) AND m.superseded = 0"
+        )
+        where, params = self._where(kind, project, stack)
+        rows = {row[0]: row for row in self.db.execute(sql + where, [*ids, *params])}
+        return [_hit(rows[i], terms, 0.0) for i in ids if i in rows]
+
+
+def _hit(row: tuple, terms: list[str], score: float) -> Hit:
+    entry_id, kind, title, project, stack_json, body, reviewed = row
+    return Hit(
+        id=entry_id,
+        kind=kind,
+        title=title,
+        project=project,
+        stack=json.loads(stack_json),
+        score=score,
+        snippet=_snippet(body, terms),
+        reviewed=bool(reviewed),
+    )

@@ -12,7 +12,7 @@ from pathlib import Path
 from .models import Entry, EntryError, Kind, dump, new_id, parse, title_key
 
 _ID_RE = re.compile(r"^[md]-[a-z0-9]{6}$")
-_GITIGNORE = "cache/\nlog.jsonl\nactivity.jsonl\n"
+_GITIGNORE = "cache/\nrun/\nlog.jsonl\nactivity.jsonl\nstate/.log.jsonl\n"
 _SHOWN_EVENTS = {"session_start", "pre_edit"}
 _CONTEXT_LOST = {"compact", "clear"}  # SessionStart sources after which earlier context is gone
 
@@ -23,8 +23,11 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("API key (sk-...)", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
     ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}")),
     ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
-    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
-    ("credentials in URL", re.compile(r"[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{3,}@")),
+    # Each start costs at most 31 steps, and the second part is possessive: no backtracking.
+    (
+        "credentials in URL",
+        re.compile(r"[a-z][a-z0-9+.-]{0,30}://[^\s/:@]++:[^\s/@]{3,}+@"),
+    ),
     ("bearer token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}")),
     (
         "assigned secret",
@@ -58,12 +61,37 @@ def mode() -> str:
     return chosen if chosen in MODES else "auto"
 
 
+_JWT_SERIES = re.compile(r"[A-Za-z0-9_.-]+")
+_JWT_MIN = 10
+
+
+def _has_jwt(line: str) -> bool:
+    """Three dot-separated segments: `eyJ` plus 10 characters, then two of 10 or more.
+
+    Not a regular expression: a pattern that may start at every `eyJ` rescans the same run
+    from each of them. Here every character is looked at a constant number of times.
+    """
+    if "eyJ" not in line:
+        return False
+    for series in _JWT_SERIES.findall(line):
+        parts = series.split(".")
+        for head, middle, tail in zip(parts, parts[1:], parts[2:], strict=False):
+            start = head.find("eyJ")  # the first one leaves the longest rest
+            if start < 0 or len(head) - start - 3 < _JWT_MIN:
+                continue
+            if len(middle) >= _JWT_MIN and len(tail) >= _JWT_MIN:
+                return True
+    return False
+
+
 def find_secret(text: str) -> str | None:
     """Describe the first thing in text that looks like a credential, or None."""
     for number, line in enumerate(text.splitlines(), start=1):
         for name, pattern in _SECRET_PATTERNS:
             if pattern.search(line):
                 return f"{name} on line {number}"
+        if _has_jwt(line):
+            return f"JWT on line {number}"
     return None
 
 
@@ -99,7 +127,7 @@ class Store:
         return self.pending_dir if pending else self.entries_dir
 
     def _path(self, entry_id: str, pending: bool) -> Path:
-        if not _ID_RE.match(entry_id):
+        if not _ID_RE.fullmatch(entry_id):
             raise EntryError(f"invalid id {entry_id!r}")
         return self._dir(pending) / f"{entry_id}.md"
 

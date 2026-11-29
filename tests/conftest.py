@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import shutil
+import tempfile
+import threading
+import time
 from datetime import date
+from pathlib import Path
 
 import pytest
 
 from grabli.models import Entry
+from grabli.semantic_server import Daemon
 from grabli.store import Store
+from tests.semantic_kit import FakeEmbedder
 
 
 @pytest.fixture(autouse=True)
@@ -52,3 +59,39 @@ def repo_file(tmp_path) -> str:
     (root / ".git").mkdir(parents=True)
     (root / "package.json").write_text('{"dependencies": {"@nestjs/core": "11"}}', encoding="utf-8")
     return str(root / "src" / "reports" / "ytd.service.ts")
+
+
+# --- semantic search ----------------------------------------------------------
+
+
+@pytest.fixture
+def short_home(monkeypatch):
+    """A GRABLI_HOME short enough for a unix socket (pytest's tmp_path is not)."""
+    home = Path(tempfile.mkdtemp(prefix="gr")).resolve()
+    monkeypatch.setenv("GRABLI_HOME", str(home))
+    yield Store(home)
+    shutil.rmtree(home, ignore_errors=True)
+
+
+@pytest.fixture
+def start_daemon(short_home):
+    """Start daemons in threads on the short home; they are stopped after the test."""
+    running: list[tuple[Daemon, threading.Thread]] = []
+
+    def start(embedder=None, **options) -> Daemon:
+        embedder = embedder or FakeEmbedder()
+        daemon = Daemon(short_home, lambda: embedder, **options)
+        daemon.embedder = embedder  # type: ignore[attr-defined]
+        thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not daemon.ready.is_set() and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert daemon.ready.is_set(), "the daemon did not come up"
+        running.append((daemon, thread))
+        return daemon
+
+    yield start
+    for daemon, thread in running:
+        daemon.stop()
+        thread.join(5)
