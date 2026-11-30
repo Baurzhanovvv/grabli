@@ -215,6 +215,6 @@ def test_cli_reports_storage_errors_without_a_traceback(store, monkeypatch, caps
     def locked(*_args, **_kwargs):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr("grabli.cli.Index", locked)
+    monkeypatch.setattr("grabli.search_cli.Index", locked)
     assert cli.main(["search", "отчет"]) == 1
     assert "database is locked" in capsys.readouterr().err

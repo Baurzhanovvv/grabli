@@ -158,6 +158,30 @@ def subdirs(directory: Path) -> list[Path]:
         os.close(fd)
 
 
+def subdirs_checked(directory: Path) -> tuple[list[Path], str | None]:
+    """`subdirs`, but telling "there is no directory" (empty, no problem) from a directory that
+    cannot be listed (empty and the reason: no access, a link in shared mode)."""
+    try:
+        if not enabled():
+            return [p for p in directory.iterdir() if p.is_dir()], None
+        fd = open_dir(directory)
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], reason(exc)
+    try:
+        found = []
+        for name in os.listdir(fd):
+            with contextlib.suppress(OSError):
+                if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    found.append(directory / name)
+        return found, None
+    except OSError as exc:
+        return [], reason(exc)
+    finally:
+        os.close(fd)
+
+
 def list_files(directory: Path, suffix: str) -> list[Path]:
     """Sorted `*<suffix>` of a directory. Shared: a link on the way raises UnsafeFile."""
     if not enabled():

@@ -9,9 +9,9 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from pydantic import StrictInt
 
-from . import shared
 from .index import Index
 from .models import Entry, EntryError, Kind, build
+from .search_tool import do_search
 from .state_search import do_state_search
 from .state_tools import (
     STATE_DELETE_DESCRIPTION,
@@ -75,59 +75,8 @@ _MAX_REASON = 2000
 _MAX_TITLE = 200
 _MAX_BODY = 64 * 1024
 _MAX_META = 4000
-_MAX_LIMIT = 20
 _EXISTING_CHARS = 500
 _SIMILAR = 3
-
-
-def do_search(
-    store: Store,
-    query: str | None = None,
-    id: str | None = None,  # noqa: A002 - public tool parameter name
-    kind: Kind | None = None,
-    project: str | None = None,
-    stack: list[str] | None = None,
-    limit: int = 5,
-) -> dict[str, Any]:
-    if id:
-        try:
-            entry = store.get(id)
-        except EntryError as exc:
-            return {"found": False, "hint": f"Запись не прочитана: {exc}"}
-        if entry is None:
-            return {"found": False, "hint": f"Записи {id} нет. Найди id через `query`."}
-        return {"found": True, "entry": entry.model_dump(mode="json")}
-    if not query or not query.strip():
-        return {"found": False, "hint": "Передай `query` (описание задачи) или `id`."}
-
-    try:
-        with Index(store) as index:
-            hits, mode = index.find(
-                query,
-                kind=kind,
-                project=project,
-                stack=stack,
-                limit=max(1, min(limit, _MAX_LIMIT)),
-            )
-            warnings = list(index.errors)
-    except OSError as exc:  # no cache directory for the index (shared mode: the account's own)
-        return {"found": False, "hint": f"Поисковый индекс недоступен: {shared.reason(exc)}"}
-    store.log("search", query=query, ids=[hit.id for hit in hits])
-
-    result: dict[str, Any]
-    if hits:
-        result = {"found": True, "mode": mode, "results": [hit.card() for hit in hits]}
-    else:
-        filtered = any((kind, project, stack))
-        result = {
-            "found": False,
-            "mode": mode,
-            "hint": "Ничего не найдено. Попробуй другие слова"
-            + (" или убери фильтры kind/project/stack." if filtered else "."),
-        }
-    if warnings:
-        result["warnings"] = warnings
-    return result
 
 
 def _metadata_texts(project, stack, paths, repo, commit, found_by) -> dict[str, str]:

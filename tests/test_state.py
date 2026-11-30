@@ -383,7 +383,7 @@ def test_longest_allowed_key_can_be_written_and_deleted(store):
     for key in (longest, cyrillic):
         assert do_state_write(store, "pm", key, {"a": 1})["status"] == "saved"
         assert do_state_delete(store, "pm", key) == {"status": "deleted"}
-    assert do_state_read(store, "pm") == {"found": False, "keys": []}
+    assert do_state_read(store, "pm") == {"found": False, "keys": [], "warnings": []}
 
 
 def test_delete_of_expired_record_cleans_the_file(store, monkeypatch):
@@ -476,7 +476,7 @@ def test_file_gone_between_check_and_read_is_absence(store, monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", vanish)
     assert do_state_read(store, "pm", "k") == {"found": False}
-    assert do_state_read(store, "pm") == {"found": False, "keys": []}
+    assert do_state_read(store, "pm") == {"found": False, "keys": [], "warnings": []}
     assert do_state_delete(store, "pm", "k") == {"status": "not_found"}
 
 

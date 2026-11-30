@@ -143,6 +143,7 @@ Or just tell the agent: *"log this mistake in grabli"*.
 | `grabli search <query>` | Search the journal |
 | `grabli state get\|set\|list\|delete\|namespaces` | Agent state records |
 | `grabli state search <query>` | Search the state by words and, with the daemon, by meaning |
+| `--json` on `search`, `state search`, `state get`, `state list`, `state namespaces` | One JSON object on stdout, the same as the MCP tool returns; for another program. A value starting with `-` goes after `--`: `grabli state get --json pm -- -x` |
 | `grabli semantic serve` / `status` | Run the optional embedding daemon / check it |
 | `grabli graph [--project] [--namespace] [--no-similar] [--max-nodes]` | Memory graph as JSON on stdout, for an outside viewer |
 | `grabli serve` | MCP server: `search`, `propose`, `retract`, `status`, `state_*` (incl. `state_search`) |

@@ -27,6 +27,19 @@ def state_reason(exc: Exception) -> str:
     return f"ошибка файловой системы ({type(exc).__name__})"
 
 
+MAX_WARNINGS = 5
+MAX_WARNING_CHARS = 300
+
+
+def with_warnings(result: dict[str, Any], messages: list[str]) -> dict[str, Any]:
+    """Put `warnings` into a tool result: always present, capped in number and length;
+    `warnings_skipped` counts what the cap left out (only when something was)."""
+    result["warnings"] = [m[:MAX_WARNING_CHARS] for m in messages[:MAX_WARNINGS]]
+    if len(messages) > MAX_WARNINGS:
+        result["warnings_skipped"] = len(messages) - MAX_WARNINGS
+    return result
+
+
 NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACTOR_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,63}$")
 MAX_KEY_CHARS = 200

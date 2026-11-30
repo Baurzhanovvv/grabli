@@ -6,12 +6,15 @@ import argparse
 import json
 import sys
 
-from . import shared
+from . import cli_json, shared
 from .state import State, StateError
+from .state_tools import do_state_namespaces, do_state_read
 from .store import Store
 
 
 def _get(args: argparse.Namespace) -> int:
+    if args.as_json:
+        return cli_json.emit(do_state_read(Store(), args.namespace, args.key))
     record = State().get(args.namespace, args.key)
     if record is None:
         print("Нет такой записи.", file=sys.stderr)
@@ -38,6 +41,8 @@ def _set(args: argparse.Namespace) -> int:
 
 
 def _list(args: argparse.Namespace) -> int:
+    if args.as_json:
+        return cli_json.emit(do_state_read(Store(), args.namespace))
     records, errors = State().list(args.namespace)
     for message in errors:
         print(f"пропущен файл: {message}", file=sys.stderr)
@@ -60,6 +65,8 @@ def _delete(args: argparse.Namespace) -> int:
 def _search(args: argparse.Namespace) -> int:
     from .state_search import do_state_search
 
+    if args.as_json:
+        return cli_json.emit(do_state_search(Store(), args.query, args.namespace, args.limit))
     result = do_state_search(Store(), args.query, args.namespace, max(1, args.limit))
     if "error" in result:
         raise StateError(result["error"])
@@ -78,7 +85,9 @@ def _search(args: argparse.Namespace) -> int:
     return 0
 
 
-def _namespaces(_: argparse.Namespace) -> int:
+def _namespaces(args: argparse.Namespace) -> int:
+    if args.as_json:
+        return cli_json.emit(do_state_namespaces(Store()))
     names = State().namespaces()
     print("\n".join(names) if names else "Namespace-ов нет.")
     return 0
@@ -97,13 +106,18 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
         action.add_argument("namespace")
         if name != "list":
             action.add_argument("key")
+        if name in ("get", "list"):
+            cli_json.add_flag(action)
         if name == "set":
             action.add_argument("json", nargs="?", help="JSON-объект; без него или `-` — stdin")
             action.add_argument("--ttl", type=int, metavar="SECONDS", help="срок жизни, секунды")
-        action.set_defaults(run=handler)
+        action.set_defaults(run=handler, clean=name in ("get", "list"))
     find = actions.add_parser("search", help="поиск по ключам и значениям")
     find.add_argument("query")
     find.add_argument("--namespace")
     find.add_argument("--limit", type=int, default=5)
-    find.set_defaults(run=_search)
-    actions.add_parser("namespaces", help="список namespace").set_defaults(run=_namespaces)
+    cli_json.add_flag(find)
+    find.set_defaults(run=_search, clean=True)
+    names = actions.add_parser("namespaces", help="список namespace")
+    cli_json.add_flag(names)
+    names.set_defaults(run=_namespaces, clean=True)

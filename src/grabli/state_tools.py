@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from . import shared
 from .state import State, StateError, StateRecord
-from .state_checks import state_reason
+from .state_checks import state_reason, with_warnings
 from .store import Store
 
 STATE_READ_DESCRIPTION = (
@@ -53,14 +53,16 @@ def do_state_read(store: Store, namespace: str, key: str | None = None) -> dict[
             return {"found": True, "record": shown}
         records, errors = state.list(namespace)
     except (StateError, OSError, ValidationError) as exc:
-        return {"found": False, "error": state_reason(exc)}
-    result: dict[str, Any] = {
-        "found": bool(records),
-        "keys": [_key_row(r) for r in records],
-    }
-    if errors:
-        result["warnings"] = [error[:300] for error in errors]
-    return result
+        failed: dict[str, Any] = {"found": False, "error": state_reason(exc)}
+        return failed if key is not None else with_warnings({**failed, "keys": []}, [])
+    result = {"found": bool(records), "keys": [_key_row(r) for r in records]}
+    return with_warnings(result, errors)
+
+
+def do_state_namespaces(store: Store) -> dict[str, Any]:
+    """The namespaces on disk; a `state/` that cannot be listed is a warning, not an empty list."""
+    names, errors = State(store).namespaces_checked()
+    return with_warnings({"namespaces": names}, errors)
 
 
 def do_state_write(

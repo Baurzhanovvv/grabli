@@ -219,7 +219,7 @@ def test_state_search_failure_names_no_path(short_home, monkeypatch):
     def broken(self):
         raise PermissionError(13, "Permission denied", "/Users/someone/.grabli/state")
 
-    monkeypatch.setattr(State, "namespaces", broken)
+    monkeypatch.setattr(State, "namespaces_checked", broken)
     result = do_state_search(short_home, "слово")
     assert result["found"] is False
     assert "/Users" not in result["error"] and "grabli" not in result["error"]

@@ -52,6 +52,11 @@ def enabled() -> bool:
     return os.environ.get("GRABLI_SHARED") == "1"
 
 
+def safe_name(name: str) -> str:
+    """A file name for a message: a name that is not UTF-8 (a surrogate) shows as `\\udcff`."""
+    return name.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def reason(exc: OSError) -> str:
     """What may be reported about a failed file: no path."""
     return exc.strerror or type(exc).__name__

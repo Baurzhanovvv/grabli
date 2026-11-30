@@ -23,6 +23,7 @@ from .shared_base import (
     outside_store,
     reason,
     root,
+    safe_name,
 )
 from .shared_cache import cache_dir_for, ensure_cache, remove_sqlite
 from .shared_daemon import (
@@ -45,6 +46,7 @@ from .shared_fs import (
     read_text_owner,
     real_dir,
     subdirs,
+    subdirs_checked,
     writer_name,
 )
 from .shared_logs import json_line, log_lines
@@ -97,8 +99,10 @@ __all__ = [
     "remove_sqlite",
     "root",
     "run_error",
+    "safe_name",
     "socket_mode",
     "subdirs",
+    "subdirs_checked",
     "trusted_peer",
     "unlink",
     "write_text",

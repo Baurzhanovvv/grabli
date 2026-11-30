@@ -179,6 +179,7 @@ def test_search_miss_is_not_an_error(store, make_entry):
     assert do_search(store) == {
         "found": False,
         "hint": "Передай `query` (описание задачи) или `id`.",
+        "warnings": [],
     }
     miss = do_search(store, query="kubernetes", kind="mistake")
     assert miss["found"] is False

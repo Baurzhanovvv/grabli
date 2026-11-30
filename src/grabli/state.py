@@ -122,20 +122,22 @@ class State:
         try:
             text, writer = shared.read_text_owner(path, MAX_VALUE_BYTES)
         except FileNotFoundError as exc:
-            raise Missing(path.name) from exc
+            raise Missing(shared.safe_name(path.name)) from exc
         except (OSError, UnicodeDecodeError) as exc:
-            raise _broken(path.name, exc) from None
+            raise _broken(shared.safe_name(path.name), exc) from None
         try:
             record = StateRecord.model_validate_json(text)
         except (ValidationError, RecursionError) as exc:
-            raise _broken(path.name, exc) from None
+            raise _broken(shared.safe_name(path.name), exc) from None
         record.mark_writer(writer)
         if key is not None and record.key != key:
-            raise KeyCollision(f"{path.name}: имя файла занято другим ключом")
+            raise KeyCollision(f"{shared.safe_name(path.name)}: имя файла занято другим ключом")
         if record.namespace != namespace or (
             by_name and path.name != encode_key(record.key) + SUFFIX
         ):
-            raise StateError(f"{path.name}: содержимое не соответствует имени файла")
+            raise StateError(
+                f"{shared.safe_name(path.name)}: содержимое не соответствует имени файла"
+            )
         return record
 
     def get(self, namespace: str, key: str) -> StateRecord | None:
@@ -170,6 +172,12 @@ class State:
 
     def namespaces(self) -> list[str]:
         return sorted(p.name for p in shared.subdirs(self.root) if NAMESPACE_RE.fullmatch(p.name))
+
+    def namespaces_checked(self) -> tuple[list[str], list[str]]:
+        """Namespaces and the reason `state/` could not be listed: a missing one is just empty."""
+        found, problem = shared.subdirs_checked(self.root)
+        names = sorted(p.name for p in found if NAMESPACE_RE.fullmatch(p.name))
+        return names, [f"state: {problem}"] if problem else []
 
     def set(
         self, namespace: str, key: str, value: object, ttl_seconds: int | None = None

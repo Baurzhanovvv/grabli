@@ -175,7 +175,7 @@ class Store:
                 if entry.id != path.stem:
                     raise EntryError(_ID_MISMATCH.format(_shown(entry.id)))
             except (EntryError, OSError, UnicodeDecodeError, RecursionError) as exc:
-                errors.append(f"{path.name}: {_why(exc)}")
+                errors.append(f"{shared.safe_name(path.name)}: {_why(exc)}")
                 continue
             entries.append(entry)
         return entries, errors
@@ -199,7 +199,7 @@ class Store:
         except shared.UnsafeFile as exc:
             raise EntryError(f"{path.name}: {exc}") from None
         if entry.id != entry_id:
-            raise EntryError(f"file {path.name} holds id {_shown(entry.id)}")
+            raise EntryError(f"file {shared.safe_name(path.name)} holds id {_shown(entry.id)}")
         return entry
 
     def new_id(self, kind: Kind) -> str:

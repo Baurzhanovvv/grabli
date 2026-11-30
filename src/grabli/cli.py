@@ -11,9 +11,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import graph_cli, hooks, install, semantic_cli, shared, state_cli, status
+from . import (
+    cli_json,
+    graph_cli,
+    hooks,
+    install,
+    search_cli,
+    semantic_cli,
+    shared,
+    state_cli,
+    status,
+)
 from .context import project_root, repo_root
-from .index import Index
 from .models import EntryError, dump
 from .semantic import SemanticError
 from .state import StateError
@@ -46,27 +55,6 @@ def _serve(_: argparse.Namespace) -> int:
     from .server import build_server  # the MCP SDK is slow to import; hooks must not pay for it
 
     build_server().run()
-    return 0
-
-
-def _search(args: argparse.Namespace) -> int:
-    with Index(Store()) as index:
-        hits, mode = index.find(
-            args.query,
-            kind=args.kind,
-            project=args.project,
-            stack=args.stack,
-            limit=max(1, args.limit),
-        )
-        _warn(index.errors)
-    if mode == "hybrid":
-        print("режим: hybrid (слова и смысл)", file=sys.stderr)
-    if not hits:
-        print("Ничего не найдено.")
-        return 0
-    for hit in hits:
-        print(f"{hit.id}  {hit.kind:<8}  {hit.score:>9.3g}  {hit.title}")
-        print(f"    {hit.snippet}")
     return 0
 
 
@@ -287,13 +275,7 @@ def _parser() -> argparse.ArgumentParser:
 
     commands.add_parser("serve", help="запустить MCP-сервер (stdio)").set_defaults(run=_serve)
 
-    search = commands.add_parser("search", help="поиск по журналу")
-    search.add_argument("query")
-    search.add_argument("--kind", choices=["mistake", "decision"])
-    search.add_argument("--project")
-    search.add_argument("--stack", action="append")
-    search.add_argument("--limit", type=int, default=5)
-    search.set_defaults(run=_search)
+    search_cli.add_parser(commands)
 
     propose = commands.add_parser(
         "propose", help="предложить запись (текст из --body или из stdin)"
@@ -376,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         shared.enter(home())
+        if getattr(args, "clean", False):
+            cli_json.clean_args(args)
         return args.run(args)
     except (
         EntryError,

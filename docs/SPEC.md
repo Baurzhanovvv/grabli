@@ -515,14 +515,39 @@ is searched as is, with a warning, and is never deleted.
 | `grabli remove <id> [--reason]` | Take an entry out of the journal. The file moves to `retracted/`. |
 | `grabli mode [auto\|review]` | Show or set the mode. |
 | `grabli pending` / `reject <id>` | Queue operations (review mode). |
-| `grabli search <query> [--kind] [--project] [--stack] [--limit]` | Search the journal. |
+| `grabli search <query> [--kind] [--project] [--stack] [--limit] [--json]` | Search the journal. `--json`: the MCP `search` result as one JSON object. |
 | `grabli status [project] [--forget P]` | What is going on in the connected projects. See 8.5. |
 | `grabli state get\|set\|delete <ns> <key>` | State records; `set` takes JSON from the argument or stdin, `--ttl SECONDS`. |
-| `grabli state search <query> [--namespace] [--limit]` | Search the state (8.6). |
+| `grabli state search <query> [--namespace] [--limit] [--json]` | Search the state (8.6). `--json`: the MCP `state_search` result. |
 | `grabli semantic serve` / `status` | Run the embedding daemon / ask whether it is up (8.6). |
 | `grabli graph [--project P] [--namespace N] [--no-similar] [--max-nodes N]` | The memory graph as JSON on stdout, for an outside viewer (8.7). |
 | `grabli state list <ns>` / `namespaces` | Keys of a namespace / all namespaces. |
 | `grabli hook <event> [--block]` | Hook handlers; read hook JSON from stdin. |
+
+`--json` (`search`, `state search`, `state get`, `state list`, `state namespaces`). Stdout is one
+JSON object on one line, ASCII only (non-ASCII is `\uXXXX`), and nothing else. The result is
+what the MCP tool returns, produced by the same function. A reading command writes nothing into
+the store: no usage log, no directories, no `.gitignore` (the MCP `search` logs, best effort;
+the personal index cache may be created). Exit code 0 whenever the JSON was printed, including
+`found: false` and an `error`; non-zero only when no JSON can be printed (an unusable shared
+root, bad arguments), with the message on stderr. Without `--json` the output and codes are
+unchanged. A value that starts with `-` is read as an option unless the caller puts it after
+`--`, with every option before it: `grabli state get --json pm -- -x`,
+`grabli search --json -- --help`. Bytes in an argument that are not UTF-8 become U+FFFD.
+
+Shapes, exactly:
+
+| Command | Result |
+|---|---|
+| `state namespaces` | `{namespaces: [str], warnings: [str]}`; a missing `state/` is `[]` with no warning, one that cannot be listed (no access, a link in shared mode) is `[]` with the reason in `warnings`. |
+| `state list <ns>` | `{found: bool, keys: [{key, updated, by, writer?}], warnings: [str]}`; a namespace error: `{found: false, error, keys: [], warnings: []}`. |
+| `state get <ns> <key>` | `{found: true, record: {..., writer?}}`, `{found: false}`, or `{found: false, error}` for an invalid namespace or key. |
+| `state search <query>` | `{found, mode, results?, hint?, error?, warnings: [str]}`; `warnings` is always there. |
+| `search <query>` | `{found, mode?, results?, hint?, error?, warnings: [str]}`; `error` (index unavailable, sqlite failure) means the search did not run, `hint` alone means nothing was found. |
+
+`writer` only in shared mode. `warnings` holds at most 5 messages of at most 300 characters;
+`warnings_skipped` (only when above zero) counts the rest. File names in messages are shown
+with `\udcff` for bytes that are not UTF-8.
 
 ### 8.5 Status facade
 

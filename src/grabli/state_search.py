@@ -13,13 +13,12 @@ from . import semantic
 from .index import normalize, tokens
 from .semantic import POOL, flatten, rrf
 from .state import State, StateError, StateRecord
-from .state_checks import check_namespace, state_reason
+from .state_checks import check_namespace, state_reason, with_warnings
 from .store import Store
 
 _MAX_LIMIT = 20
 _SNIPPET_CHARS = 180
 _KEY_WEIGHT = 2.0  # a word in the key counts more than one in a value
-_MAX_WARNINGS = 5
 
 
 def _snippet(record: StateRecord, terms: list[str]) -> str:
@@ -38,7 +37,10 @@ def _score(record: StateRecord, terms: list[str]) -> float:
 def _records(state: State, namespace: str | None) -> tuple[list[StateRecord], list[str]]:
     records: list[StateRecord] = []
     errors: list[str] = []
-    for name in [namespace] if namespace else state.namespaces():
+    names = [namespace] if namespace else None
+    if names is None:
+        names, errors = state.namespaces_checked()
+    for name in names:
         found, problems = state.list(name)
         records.extend(found)
         errors.extend(problems)
@@ -60,17 +62,20 @@ def do_state_search(
     store: Store, query: str, namespace: str | None = None, limit: int = 5
 ) -> dict[str, Any]:
     if not query or not query.strip():
-        return {
-            "found": False,
-            "mode": "fts",  # nothing was looked up, so the daemon was not asked
-            "hint": "Передай `query`: слова или описание того, что ищешь.",
-        }
+        return with_warnings(
+            {
+                "found": False,
+                "mode": "fts",  # nothing was looked up, so the daemon was not asked
+                "hint": "Передай `query`: слова или описание того, что ищешь.",
+            },
+            [],
+        )
     try:
         if namespace is not None:
             check_namespace(namespace)
         records, errors = _records(State(store), namespace)
     except (StateError, OSError) as exc:
-        return {"found": False, "mode": "fts", "error": state_reason(exc)}
+        return with_warnings({"found": False, "mode": "fts", "error": state_reason(exc)}, [])
     terms = tokens(query)
     lexical = sorted(
         ((r, s) for r in records if (s := _score(r, terms)) > 0),
@@ -95,9 +100,7 @@ def do_state_search(
         result["results"] = cards
     else:
         result["hint"] = "Ничего не найдено. Попробуй другие слова."
-    if errors:
-        result["warnings"] = [error[:300] for error in errors[:_MAX_WARNINGS]]
-    return result
+    return with_warnings(result, errors)
 
 
 def _cards(
