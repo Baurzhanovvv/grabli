@@ -9,10 +9,10 @@ in auto mode (marked `reviewed: false`), into the queue in review mode.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
+from . import shared
 from .context import repo_root
 from .models import title_key
 from .store import Store
@@ -148,14 +148,14 @@ def _seen(store: Store) -> set[str]:
     compaction. The last covers drafts the human rejected, which leave no file but
     come back in every later summary of the session."""
     seen = {_key(e.title) for pending in (False, True) for e in store.load(pending=pending)[0]}
-    if store.log_path.is_file():
-        for line in store.log_path.read_text(encoding="utf-8").splitlines():
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
+    if shared.is_file(store.log_path):
+        for line in shared.log_lines(store.log_path, errors="strict"):
+            record = shared.json_line(line)
+            if record is None or record.get("event") != "compact_capture":
                 continue
-            if isinstance(record, dict) and record.get("event") == "compact_capture":
-                seen.update(record.get("titles") or [])
+            titles = record.get("titles")
+            if isinstance(titles, list):
+                seen.update(t for t in titles if isinstance(t, str))
     return seen
 
 

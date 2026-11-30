@@ -9,6 +9,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from pydantic import StrictInt
 
+from . import shared
 from .index import Index
 from .models import Entry, EntryError, Kind, build
 from .state_search import do_state_search
@@ -99,11 +100,18 @@ def do_search(
     if not query or not query.strip():
         return {"found": False, "hint": "Передай `query` (описание задачи) или `id`."}
 
-    with Index(store) as index:
-        hits, mode = index.find(
-            query, kind=kind, project=project, stack=stack, limit=max(1, min(limit, _MAX_LIMIT))
-        )
-        warnings = list(index.errors)
+    try:
+        with Index(store) as index:
+            hits, mode = index.find(
+                query,
+                kind=kind,
+                project=project,
+                stack=stack,
+                limit=max(1, min(limit, _MAX_LIMIT)),
+            )
+            warnings = list(index.errors)
+    except OSError as exc:  # no cache directory for the index (shared mode: the account's own)
+        return {"found": False, "hint": f"Поисковый индекс недоступен: {shared.reason(exc)}"}
     store.log("search", query=query, ids=[hit.id for hit in hits])
 
     result: dict[str, Any]

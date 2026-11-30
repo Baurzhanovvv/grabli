@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from grabli import shared_base
 from grabli.models import Entry
 from grabli.semantic_server import Daemon
 from grabli.store import Store
@@ -19,6 +21,17 @@ from tests.semantic_kit import FakeEmbedder
 def _isolated_home(tmp_path, monkeypatch):
     """No test may touch the real ~/.grabli, whether or not it asks for `store`."""
     monkeypatch.setenv("GRABLI_HOME", str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
+def _keep_process_state():
+    """`cli.main` in shared mode sets umask 007 for the process and remembers the old one."""
+    umask = os.umask(0)
+    os.umask(umask)
+    remembered = list(shared_base._ORIGINAL_UMASK)
+    yield
+    os.umask(umask)
+    shared_base._ORIGINAL_UMASK[:] = remembered
 
 
 @pytest.fixture
@@ -59,6 +72,21 @@ def repo_file(tmp_path) -> str:
     (root / ".git").mkdir(parents=True)
     (root / "package.json").write_text('{"dependencies": {"@nestjs/core": "11"}}', encoding="utf-8")
     return str(root / "src" / "reports" / "ytd.service.ts")
+
+
+@pytest.fixture
+def shared_store(tmp_path, monkeypatch):
+    root = tmp_path / "fleet"
+    root.mkdir()
+    os.chmod(root, 0o2770)
+    monkeypatch.setenv("GRABLI_HOME", str(root))
+    monkeypatch.setenv("GRABLI_SHARED", "1")
+    monkeypatch.setenv("GRABLI_ACTOR", "dev-1")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))  # the account's own cache
+    monkeypatch.delenv("GRABLI_MODE", raising=False)
+    previous = os.umask(0o007)  # what `shared.enter` does at the start of every process
+    yield Store(root)
+    os.umask(previous)
 
 
 # --- semantic search ----------------------------------------------------------

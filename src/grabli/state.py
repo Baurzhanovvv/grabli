@@ -7,10 +7,7 @@ and never see half a record.
 
 from __future__ import annotations
 
-import fcntl
 import json
-import os
-import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -18,8 +15,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
+from . import shared
 from .state_checks import (
     ACTOR_RE,
     MAX_KEY_CHARS,
@@ -64,6 +62,15 @@ class StateRecord(BaseModel):
     updated: AwareDatetime
     by: str | None = Field(default=None, pattern=ACTOR_RE.pattern)
     expires: AwareDatetime | None = None
+    # Not a field of the file: the unix account that owns it, set when it is read (shared mode).
+    _writer: str | None = PrivateAttr(default=None)
+
+    @property
+    def writer(self) -> str | None:
+        return self._writer
+
+    def mark_writer(self, name: str | None) -> None:
+        self._writer = name
 
     def alive(self, now: datetime) -> bool:
         return self.expires is None or self.expires > now
@@ -75,6 +82,8 @@ def _now() -> datetime:
 
 def _broken(name: str, exc: Exception) -> StateError:
     """A message without the path and without a piece of the file's content."""
+    if isinstance(exc, shared.UnsafeFile):
+        return StateError(f"{name}: небезопасный файл ({exc})")
     if isinstance(exc, ValidationError):
         kinds = sorted({err["type"] for err in exc.errors(include_input=False, include_url=False)})
         return StateError(f"{name}: файл повреждён ({', '.join(kinds[:3])})")
@@ -99,20 +108,19 @@ class State:
     @contextmanager
     def _locked(self, namespace: str) -> Iterator[None]:
         directory = self._dir(namespace)
-        directory.mkdir(parents=True, exist_ok=True)
-        with (directory / _LOCK_NAME).open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
+        shared.ensure_dir(directory)
+        try:
+            with shared.exclusive_lock(directory / _LOCK_NAME):
                 yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        except shared.LockBusy:
+            raise StateError("namespace занят другим процессом дольше десяти секунд") from None
 
     @staticmethod
     def _load(
         path: Path, namespace: str, key: str | None = None, by_name: bool = True
     ) -> StateRecord:
         try:
-            text = path.read_text(encoding="utf-8")
+            text, writer = shared.read_text_owner(path, MAX_VALUE_BYTES)
         except FileNotFoundError as exc:
             raise Missing(path.name) from exc
         except (OSError, UnicodeDecodeError) as exc:
@@ -121,6 +129,7 @@ class State:
             record = StateRecord.model_validate_json(text)
         except (ValidationError, RecursionError) as exc:
             raise _broken(path.name, exc) from None
+        record.mark_writer(writer)
         if key is not None and record.key != key:
             raise KeyCollision(f"{path.name}: имя файла занято другим ключом")
         if record.namespace != namespace or (
@@ -143,7 +152,11 @@ class State:
         errors: list[str] = []
         directory = self._dir(namespace)
         now = _now()
-        for path in sorted(directory.glob(f"*{SUFFIX}")) if directory.is_dir() else []:
+        try:
+            paths = shared.list_files(directory, SUFFIX)
+        except OSError as exc:
+            return records, [f"{namespace}: {shared.reason(exc)}"]
+        for path in paths:
             try:
                 record = self._load(path, namespace)
             except Missing:
@@ -156,11 +169,7 @@ class State:
         return records, errors
 
     def namespaces(self) -> list[str]:
-        if not self.root.is_dir():
-            return []
-        return sorted(
-            p.name for p in self.root.iterdir() if p.is_dir() and NAMESPACE_RE.fullmatch(p.name)
-        )
+        return sorted(p.name for p in shared.subdirs(self.root) if NAMESPACE_RE.fullmatch(p.name))
 
     def set(
         self, namespace: str, key: str, value: object, ttl_seconds: int | None = None
@@ -257,39 +266,31 @@ class State:
 
     @staticmethod
     def _write(path: Path, text: str) -> None:
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".write-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        shared.atomic_write(path, text, prefix=".write-", sync=True)
 
     @staticmethod
     def _sweep_tmp(directory: Path) -> None:
         """Temporary files of writers that died; a live writer holds the lock we hold now."""
         cutoff = time.time() - _STALE_TMP_SECONDS
-        for tmp in directory.glob(".write-*.tmp"):
+        for tmp in shared.quiet_files(directory, ".tmp"):
             try:
-                if tmp.stat().st_mtime < cutoff:
-                    tmp.unlink()
+                modified = shared.file_mtime(tmp)
+                if tmp.name.startswith(".write-") and modified is not None and modified < cutoff:
+                    shared.unlink(tmp)
             except OSError:
                 continue
 
     def _to_trash(self, namespace: str, path: Path, name: str | None = None) -> None:
         trash = self.root / _TRASH / namespace
-        trash.mkdir(parents=True, exist_ok=True)
+        shared.ensure_dir(trash)
         stamp = datetime.now(UTC).strftime(_STAMP)
-        os.replace(path, trash / f"{stamp}__{name or path.name}")
+        shared.move(path, trash / f"{stamp}__{name or path.name}")
 
     def delete(self, namespace: str, key: str) -> bool:
         """Move the record to `state/.trash/<namespace>/`. True when a live or broken one went."""
         path = self._path(namespace, key)
         actor = current_actor()  # a delete is a write
-        if not self._dir(namespace).is_dir():
+        if not shared.real_dir(self._dir(namespace)):
             return False  # nothing there: no directory and no lock file to leave behind
         with self._locked(namespace):
             try:
@@ -312,5 +313,4 @@ class State:
             "key": key,
             "by": actor,
         }
-        with (self.root / _LOG_NAME).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        shared.append_text(self.root / _LOG_NAME, json.dumps(record, ensure_ascii=False) + "\n")

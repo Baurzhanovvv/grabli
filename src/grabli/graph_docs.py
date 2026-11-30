@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from datetime import time as day_start
 from typing import Any
 
+from . import shared
 from .models import Entry
 from .state import State, StateRecord
 from .store import Store
@@ -104,6 +105,8 @@ def _entry_doc(entry: Entry, found: set[str]) -> Doc:
         "created": entry.created.isoformat(),
         "superseded": superseded is not None,
     }
+    if shared.enabled():
+        node["writer"] = entry.writer
     env = [(f"stack:{name_id(tag)}", cut(tag), "has_stack") for tag in tags]
     if entry.project:
         env.append((f"project:{name_id(entry.project)}", cut(entry.project), "in_project"))
@@ -134,6 +137,8 @@ def _state_doc(record: StateRecord, valid: set[str]) -> Doc:
         "updated": record.updated.isoformat(),
         "by": record.by,
     }
+    if shared.enabled():
+        node["writer"] = record.writer
     env = [(f"namespace:{record.namespace}", record.namespace, "in_namespace")]
     if record.by:
         env.append((f"actor:{record.by}", record.by, "written_by"))

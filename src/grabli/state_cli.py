@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 
+from . import shared
 from .state import State, StateError
 from .store import Store
 
@@ -15,7 +16,11 @@ def _get(args: argparse.Namespace) -> int:
     if record is None:
         print("Нет такой записи.", file=sys.stderr)
         return 1
-    print(record.model_dump_json(indent=2))
+    if shared.enabled():  # the unix owner of the file; `by` is only what the writer claimed
+        shown = {**record.model_dump(mode="json"), "writer": record.writer}
+        print(json.dumps(shown, ensure_ascii=False, indent=2))
+    else:
+        print(record.model_dump_json(indent=2))
     return 0
 
 
@@ -39,7 +44,8 @@ def _list(args: argparse.Namespace) -> int:
     if not records:
         print("Записей нет.")
     for record in records:
-        print(f"{record.key}  {record.updated.isoformat()}  {record.by or '-'}")
+        owner = f"  {record.writer}" if shared.enabled() else ""
+        print(f"{record.key}  {record.updated.isoformat()}  {record.by or '-'}{owner}")
     return 0
 
 

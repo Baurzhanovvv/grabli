@@ -6,7 +6,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .state import State, StateError
+from . import shared
+from .state import State, StateError, StateRecord
 from .state_checks import state_reason
 from .store import Store
 
@@ -32,6 +33,13 @@ STATE_SEARCH_DESCRIPTION = (
 )
 
 
+def _key_row(record: StateRecord) -> dict[str, Any]:
+    row = {"key": record.key, "updated": record.updated.isoformat(), "by": record.by}
+    if shared.enabled():
+        row["writer"] = record.writer
+    return row
+
+
 def do_state_read(store: Store, namespace: str, key: str | None = None) -> dict[str, Any]:
     state = State(store)
     try:
@@ -39,13 +47,16 @@ def do_state_read(store: Store, namespace: str, key: str | None = None) -> dict[
             record = state.get(namespace, key)
             if record is None:
                 return {"found": False}
-            return {"found": True, "record": record.model_dump(mode="json")}
+            shown = record.model_dump(mode="json")
+            if shared.enabled():
+                shown["writer"] = record.writer  # the unix owner of the file: `by` can be forged
+            return {"found": True, "record": shown}
         records, errors = state.list(namespace)
     except (StateError, OSError, ValidationError) as exc:
         return {"found": False, "error": state_reason(exc)}
     result: dict[str, Any] = {
         "found": bool(records),
-        "keys": [{"key": r.key, "updated": r.updated.isoformat(), "by": r.by} for r in records],
+        "keys": [_key_row(r) for r in records],
     }
     if errors:
         result["warnings"] = [error[:300] for error in errors]

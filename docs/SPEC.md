@@ -152,6 +152,108 @@ a session started in.
   Reads are not logged. The file is apart from `log.jsonl`, which is read in
   full on every edit.
 
+### 5.2 Shared mode
+
+One store for several unix accounts of one group: a fleet of agents on one host, each
+under its own account, reading and adding to each other's records. The threat model is a
+hostile account of the group with write access to the store (and, later, a more privileged
+service that reads it).
+
+- **Interface.** `GRABLI_HOME=<any path>`, `GRABLI_SHARED=1` (exactly `1`; `true`, `yes`, an
+  empty value and anything else mean the plain mode), `GRABLI_ACTOR=<role>`, and, to use the semantic daemon,
+  `GRABLI_DAEMON_USER=<account that runs it>`. Without `GRABLI_SHARED` nothing in this section applies and
+  nothing changes: the modes, the reading and the behavior are those of the single-account
+  store.
+- **The root is made by the installer**, not by grabli: any owner, the fleet's group, `2770`.
+  grabli refuses, with an error and without creating or changing anything, when the root
+  does not exist, is not a directory, is a symbolic link, lacks group `rwx`, or this account
+  cannot enter and write it. A hook in that situation prints the error and exits 0.
+  The host should have `fs.protected_hardlinks=1` (the Linux default on current
+  distributions); grabli also refuses to change the mode of a file with more than one
+  link, so a hard link planted by another account cannot widen a file's permissions.
+- **Derived data is not shared.** The sqlite indexes, the embedding model and the rest of
+  what used to be `cache/` are rebuilt from the records, and a database or a model file that
+  another account can write is data and code this account would trust (a planted database
+  returns forged cards; a trigger can hang a query; a swapped `model.onnx` runs in the
+  daemon). In shared mode they live in `$XDG_CACHE_HOME/grabli/<hash of the real root
+  path>/` (default `~/.cache`), directory `0700`, made by the account itself and refused if
+  it belongs to anyone else or is a link. Only the indexes need it: if it cannot be made
+  (a read-only HOME), writes and reads by key still work and search answers that the
+  index is unavailable. `GRABLI_MODEL_CACHE` still overrides the model
+  cache. Nothing named `cache` is read or written in the shared root.
+- **Modes.** Directories of records are `2770` (setgid, group-writable, no sticky bit: an
+  account replaces a record of another by writing the directory). **Records** (entries,
+  the queue, `retracted/`, state records, `state/.trash/`, `mode`, `.gitignore`) are
+  `0640`: others read them, nobody but the owner writes them in place, so an update by
+  another account is always a replacement of the file and `writer` (below) is the owner of
+  the new inode. **Shared logs and lock files** (`log.jsonl`, `activity.jsonl`,
+  `state/.log.jsonl`, namespace `.lock`, `run/semantic.lock`, `semantic.state`) are
+  `0660`: every account appends to them or locks them. `run/` is `3770` (sticky).
+  Modes are set only through `fchmod` on a descriptor that was checked (ours, a regular
+  file, one link; a directory ours); a path is never `chmod`-ed, and the daemon's socket
+  gets its mode (`0660`) from the umask at `bind`. The process starts with `umask 007`;
+  `grabli install` runs with the umask the process started with, so the project's files
+  keep their usual modes. A record that is an older `0660` becomes `0640` when it is moved
+  (retract, trash) or rewritten.
+- **No path is followed.** `O_NOFOLLOW` only covers the last name, so every operation walks
+  from a descriptor of the root, opening each directory with `O_DIRECTORY|O_NOFOLLOW`
+  relative to the previous one, and open, rename, unlink, stat and mkdir take that
+  descriptor (`dir_fd`). A link at any level (`entries/`, `state/<ns>/`, `retracted/`) is
+  an error and no operation reaches through it; there is no check-then-use window.
+- **One daemon for the whole store, and whom to trust.** One account runs
+  `grabli semantic serve`; the others reach it through the socket (`0660`, in `run/`).
+  Nothing inside the shared tree can anchor trust: a member of the group can rename `run/`
+  and put a directory of their own, with a lock and a socket, in its place (the root is
+  group-writable). So a client in shared mode talks to a daemon only when
+  `GRABLI_DAEMON_USER` is set and the kernel says (`SO_PEERCRED`; `LOCAL_PEERCRED` on macOS)
+  that the process on the other end of the socket runs as that account. Without the variable,
+  or for any other peer, or on a platform that cannot tell, there is no daemon: search is by
+  words. `semantic status` says so. The daemon in shared mode refuses to start, before it
+  loads the model, unless `GRABLI_DAEMON_USER` is its own account; it also refuses a `run/`
+  that is not its own and sticky, and a file of another account in `run/` (a sticky directory
+  would keep it from removing it; the message names who can). `run/` is `3770`, so a member
+  of the group cannot unlink another's socket in it, but nothing prevents renaming `run/`
+  itself: that attack makes the daemon unavailable (a client sees an untrusted peer and
+  falls back), it does not redirect queries. `semantic status` and the lock probe open the
+  lock file without blocking. *Residual:* the socket is bound by path right after `run/` was
+  checked; a swap of `run/` in that window ends with the daemon bound in the wrong place,
+  which no client trusts.
+- **Locks.** Namespace `.lock` files are opened without following links, read-write or
+  read-only (`flock` needs no write access), taken with `LOCK_NB` and retried for ten
+  seconds; after that the write is rejected ("namespace busy") instead of hanging.
+- **`writer`.** `by` is `GRABLI_ACTOR` and can be forged. In shared mode `state_read` (one
+  record, as `record.writer`, and every row of the key list) and the graph nodes (`entry`
+  and `state`) carry `writer`: the unix account that owns the file, from `st_uid` of the
+  descriptor that was read (`pwd`; the number as a string without such an account). It is
+  not part of any file and cannot be set from one (a `writer` key in a record file makes
+  it invalid). In the plain mode the field is absent. An update by another account is a
+  replacement (records are `0640`), and the replacement belongs to whoever made it, so
+  `writer` is the account that wrote last. *Residual:* a member of the group can still
+  replace any record with a file of their own, which is then theirs and says so; bring an
+  old version back from `.trash/` or `retracted/` and the file keeps the account that
+  wrote it first (move keeps the owner), so `writer` names the original author, not whoever
+  restored it. The logs are writable by every account and say nothing reliable about who
+  wrote what.
+- **Files of other accounts are untrusted.** One reading path for entries and state
+  records (`shared.read_text_owner`): the descriptor walk above, `open` with
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` must say a regular file, at most the
+  limit plus one byte is read (1 MB for an entry, 256 KB for a state record; a larger
+  `st_size` is refused first). The `mode` file and the daemon's state file go through the
+  same open. The logs are read by their tail only: the last 8 MB, whole lines, a line over
+  64 KB is dropped, so a sparse 600 MB `log.jsonl` costs a few megabytes. Frontmatter is loaded by a `SafeLoader` that refuses an alias while the nodes are composed
+  (nested aliases expand without bound; an anchor alone, and a `*` or `&` inside a title, are
+  fine); nesting that overflows the parser is an error of that one file, and a log line that is not a JSON
+  object (`[1]`, a nesting bomb) is skipped, and so is a line with a broken byte. If the log
+  cannot be read at all, `shown_ids` says so and `pre-edit --block` does not block (what was
+  shown is unknown). A bad file is reported by name and kind of
+  problem only (never an excerpt of its content, never a path) in `warnings`, `errors`
+  or the graph's `skipped` count, and the rest of the list, the search and the graph are
+  served. A write over a bad file replaces it.
+- **Not covered.** No ownership or ACL check beyond the modes; a member of the group can
+  delete or replace any file, by design. The socket is bound by path after the directory was
+  checked; a swap in between is not prevented, only made useless (no client trusts a peer other than `GRABLI_DAEMON_USER`).
+  Parsing time of hostile YAML is bounded by the 1 MB file limit, not by a deadline.
+
 ## 6. Lifecycle
 
 ```
@@ -509,7 +611,7 @@ they only open a socket. Every failure of the daemon (absent, hung, an error
 reply, nonsense) reads as "no semantic search" and the caller falls back to
 the lexical search. `mode` in the reply says which one answered.
 
-**Lock, socket, protocol.** `GRABLI_HOME/run/` is 0700. The process holds
+**Lock, socket, protocol.** `GRABLI_HOME/run/` is 0700 (shared mode, section 5.2: 3770, lock and socket 0660). The process holds
 `flock` on `run/semantic.lock` for its whole life: whoever holds it is the
 daemon. A start that cannot take the lock for a second (it retries, because
 a `status` probe holds the lock for a moment) exits with code 1 ("already

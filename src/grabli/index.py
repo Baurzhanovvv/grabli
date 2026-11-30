@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, replace
 
 import snowballstemmer
 
-from . import semantic
+from . import semantic, shared
 from .models import Entry, dump
 from .semantic import POOL, rrf
 from .store import Store
@@ -104,8 +104,7 @@ class Index:
         except sqlite3.DatabaseError:
             # A damaged cache is rebuilt from the files, which are the source of truth.
             self.close()
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                self.path.with_name(self.path.name + suffix).unlink(missing_ok=True)
+            shared.remove_sqlite(self.path)
             self._open()
             self._sync_unless_busy()
 
@@ -119,7 +118,7 @@ class Index:
             self.errors.append("index is being updated by another process; results may be stale")
 
     def _open(self) -> None:
-        self.store.cache_dir.mkdir(parents=True, exist_ok=True)
+        shared.ensure_cache(self.store.cache_dir)
         self.db = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None)
         if self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             self.db.executescript(

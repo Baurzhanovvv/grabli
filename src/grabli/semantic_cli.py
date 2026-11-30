@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import semantic
+from . import semantic, shared
 from .semantic import SemanticError
 from .semantic_server import Daemon
 from .store import Store
@@ -61,6 +61,10 @@ def _serve(_: argparse.Namespace) -> int:
 
 
 def _status(_: argparse.Namespace) -> int:
+    unusable = shared.daemon_unusable()
+    if unusable:
+        print(f"Демон не используется: {unusable}. Поиск идёт только по словам (fts).")
+        return 1
     reply = semantic.request(Store().root, {"op": "status"})
     if reply is None or reply.get("ok") is not True:
         why = semantic.daemon_state(Store().root)

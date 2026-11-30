@@ -9,7 +9,17 @@ from typing import Literal
 
 import pathspec
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from . import shared
 
 Kind = Literal["mistake", "decision"]
 
@@ -45,6 +55,15 @@ class Entry(BaseModel):
     # False for entries written without a human: by the agent or by compaction capture.
     reviewed: bool = True
     body: str = Field(min_length=1)
+    # Never part of the file: the unix account that owns it, set when it is read (shared mode).
+    _writer: str | None = PrivateAttr(default=None)
+
+    @property
+    def writer(self) -> str | None:
+        return self._writer
+
+    def mark_writer(self, name: str | None) -> None:
+        self._writer = name
 
     @field_validator("stack")
     @classmethod
@@ -85,6 +104,23 @@ def new_id(kind: Kind) -> str:
     return f"{kind[0]}-{suffix}"
 
 
+class _NoAliasLoader(yaml.SafeLoader):
+    """`SafeLoader` that refuses an alias while the nodes are composed, before anything expands.
+
+    Nested aliases grow without bound (a few KB of frontmatter can mean gigabytes), and the
+    entries grabli writes have none. An anchor alone is harmless. One pass, no second parse.
+    """
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise EntryError("frontmatter uses YAML aliases")
+        return super().compose_node(parent, index)
+
+
+def _load_no_aliases(text: str):
+    return yaml.load(text, Loader=_NoAliasLoader)  # noqa: S506 - a SafeLoader subclass
+
+
 def parse(text: str) -> Entry:
     """Parse the text of an entry file. Raises EntryError naming what is wrong."""
     lines = text.splitlines()
@@ -94,13 +130,17 @@ def parse(text: str) -> Entry:
         end = next(i for i, line in enumerate(lines[1:], start=1) if line.strip() == _DELIMITER)
     except StopIteration:
         raise EntryError("frontmatter block is not closed with '---'") from None
+    front = "\n".join(lines[1:end])
     try:
-        meta = yaml.safe_load("\n".join(lines[1:end])) or {}
+        meta = (_load_no_aliases(front) if shared.enabled() else yaml.safe_load(front)) or {}
     except yaml.YAMLError as exc:
-        raise EntryError(f"frontmatter is not valid YAML: {exc}") from exc
+        detail = "" if shared.enabled() else f": {exc}"  # a file of another account: no excerpt
+        raise EntryError(f"frontmatter is not valid YAML{detail}") from exc
+    except RecursionError:
+        raise EntryError("frontmatter is nested too deeply") from None
     if not isinstance(meta, dict):
         raise EntryError("frontmatter must be a mapping")
-    return build({**meta, "body": "\n".join(lines[end + 1 :])})
+    return build({**meta, "body": "\n".join(lines[end + 1 :])}, redact=shared.enabled())
 
 
 def title_key(title: str) -> str:
@@ -108,14 +148,18 @@ def title_key(title: str) -> str:
     return " ".join(title.lower().replace("ё", "е").split())
 
 
-def build(fields: dict) -> Entry:
-    """Validate fields into an Entry. Raises EntryError with field names."""
+def build(fields: dict, redact: bool = False) -> Entry:
+    """Validate fields into an Entry. Raises EntryError with field names.
+
+    `redact`: fields that came from a file of another account; the error then names the kind
+    of problem and never quotes the message, which may repeat what the file holds.
+    """
     try:
         return Entry.model_validate(fields)
     except ValidationError as exc:
+        key = "type" if redact else "msg"
         problems = "; ".join(
-            f"{'.'.join(str(p) for p in err['loc']) or 'entry'}: {err['msg']}"
-            for err in exc.errors()
+            f"{'.'.join(str(p) for p in err['loc']) or 'entry'}: {err[key]}" for err in exc.errors()
         )
         raise EntryError(problems) from exc
 

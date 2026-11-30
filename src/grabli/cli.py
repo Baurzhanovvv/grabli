@@ -11,13 +11,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import graph_cli, hooks, install, semantic_cli, state_cli, status
+from . import graph_cli, hooks, install, semantic_cli, shared, state_cli, status
 from .context import project_root, repo_root
 from .index import Index
 from .models import EntryError, dump
 from .semantic import SemanticError
 from .state import StateError
-from .store import MODES, Store, mode
+from .store import MODES, Store, home, mode
 
 
 def _human() -> bool:
@@ -238,6 +238,11 @@ def _hook(args: argparse.Namespace) -> int:
 
 
 def _install(args: argparse.Namespace) -> int:
+    with shared.outside_store():  # the project's files get the modes the user's umask gives
+        return _install_into(args)
+
+
+def _install_into(args: argparse.Namespace) -> int:
     project = Path(args.path).expanduser().resolve()
     if not project.is_dir():
         raise install.InstallError(f"{project} is not a directory")
@@ -370,6 +375,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        shared.enter(home())
         return args.run(args)
     except (
         EntryError,
@@ -380,4 +386,5 @@ def main(argv: list[str] | None = None) -> int:
         OSError,
     ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
-        return 1
+        # A hook never fails the agent's work, whatever the store looks like.
+        return 0 if shared.enabled() and args.command == "hook" else 1

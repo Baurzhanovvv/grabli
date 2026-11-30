@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from . import shared
 from .semantic import state_text
 from .state import State
 from .store import Store
@@ -113,14 +114,13 @@ class VectorIndex:
             self._open()
         except (sqlite3.DatabaseError, ValueError):
             self.close()  # damaged, or a vector does not decode: rebuilt from the files
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                self.path.with_name(self.path.name + suffix).unlink(missing_ok=True)
+            shared.remove_sqlite(self.path)
             self._open()
 
     # --- storage -----------------------------------------------------------
 
     def _open(self) -> None:
-        self.store.cache_dir.mkdir(parents=True, exist_ok=True)
+        shared.ensure_cache(self.store.cache_dir)
         self.db = sqlite3.connect(self.path, isolation_level=None)
         if self.db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             self.db.executescript(
@@ -171,12 +171,12 @@ class VectorIndex:
         state = State(self.store)
         namespaces = state.namespaces()
         groups: list[tuple[str, Iterable[Path], Callable[[], list[Source]]]] = [
-            ("journal", self.store.entries_dir.glob("*.md"), self._journal_sources)
+            ("journal", shared.quiet_files(self.store.entries_dir, ".md"), self._journal_sources)
         ]
         groups += [
             (
                 f"state:{ns}",
-                (state.root / ns).glob("*.json"),
+                shared.quiet_files(state.root / ns, ".json"),
                 self._state_sources(state, ns),
             )
             for ns in namespaces

@@ -171,6 +171,29 @@ MCP tools: `state_read`, `state_write`, `state_delete`. Values are JSON
 objects up to 256 KB, checked for secrets; deleted records go to
 `state/.trash/`. Details in [docs/SPEC.md](docs/SPEC.md#51-state).
 
+## Shared store
+
+Agents under different unix accounts of one group on one host can share one store:
+
+```bash
+# once, as an administrator: a directory of the fleet's group, setgid
+install -d -g fleet -m 2770 /var/lib/fleet-memory
+
+export GRABLI_HOME=/var/lib/fleet-memory GRABLI_SHARED=1 GRABLI_ACTOR=<role>
+```
+
+grabli does not create that directory and refuses a missing, linked or not group-writable
+one. Records are `0640` and updated by replacement, logs and locks `0660`, directories
+`2770`; the indexes and the model are not shared but kept in each account's
+`$XDG_CACHE_HOME/grabli/` (`0700`). The semantic daemon is one for the whole store: others
+connect to its group-writable socket only when `GRABLI_DAEMON_USER` names the account that
+runs it and the kernel confirms the peer (without the variable, search is by words; the
+daemon itself refuses to start unless it runs as that account). `state_read` and the graph add `writer`, the owner of the file,
+unlike the forgeable `by`. Files written by other accounts are read as untrusted: no links
+at any level, no FIFOs, size-limited, logs by their tail, a bad file is a warning and not a
+failure. Needs `fs.protected_hardlinks=1`. Without `GRABLI_SHARED=1` nothing changes.
+Details: SPEC 5.2.
+
 ## Semantic search
 
 Optional. Without it everything works as before: `search` and `state_search`

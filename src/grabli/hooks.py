@@ -69,6 +69,8 @@ def pre_edit(payload: dict, store: Store, block: bool = False) -> str | None:
     entries, _ = store.load()
     session_id = payload.get("session_id") or ""
     already = store.shown_ids(session_id)
+    if already is None:  # the log is unreadable: what was shown is unknown, so never refuse
+        return None
     chosen = [e for e in for_file(entries, root, path, detect_stack(root)) if e.id not in already]
     if not chosen:
         return None

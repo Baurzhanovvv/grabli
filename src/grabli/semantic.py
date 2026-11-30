@@ -25,6 +25,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from . import shared
+
 CONNECT_TIMEOUT = 0.2  # seconds: a live daemon accepts at once
 REPLY_TIMEOUT = 2.0  # seconds for the whole reply
 MAX_REQUEST = 64 * 1024  # bytes of one request line, without the newline
@@ -63,14 +65,14 @@ def daemon_state(root: Path) -> str:
     """Why there is no answer: `down` (no daemon), `loading` (it holds the lock, no socket
     yet) or `busy` (it holds the lock and has not said what it is doing)."""
     try:
-        fd = os.open(lock_path(root), os.O_RDONLY)
+        fd = shared.lock_fd(lock_path(root))
     except OSError:
         return "down"
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         try:
-            said = state_path(root).read_text(encoding="utf-8").strip()
+            said = shared.read_text(state_path(root), 64).strip()
         except (OSError, UnicodeDecodeError):
             said = ""
         return "loading" if said == "loading" else "busy"
@@ -111,6 +113,8 @@ def request(
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(connect_timeout)
             sock.connect(str(socket_path(root)))
+            if not shared.trusted_peer(sock):
+                return None  # not the account that runs the daemon: as if there were none
             deadline = time.monotonic() + reply_timeout
             sock.settimeout(reply_timeout)
             sock.sendall(line)

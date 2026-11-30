@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from . import shared
 from .models import Entry, EntryError, Kind, dump, new_id, parse, title_key
 
 _ID_RE = re.compile(r"^[md]-[a-z0-9]{6}$")
@@ -55,7 +55,7 @@ def mode() -> str:
     chosen = os.environ.get("GRABLI_MODE", "").strip().lower()
     if chosen not in MODES:
         try:
-            chosen = (home() / "mode").read_text(encoding="utf-8").strip().lower()
+            chosen = shared.read_text(home() / "mode", 64).strip().lower()
         except (OSError, UnicodeDecodeError):
             chosen = ""
     return chosen if chosen in MODES else "auto"
@@ -107,33 +107,50 @@ def find_secret(text: str) -> str | None:
     return None
 
 
+_ID_MISMATCH = "id {} does not match the file name"
+
+
+def _shown(value: str) -> str:
+    """A value from a file in a message: not in shared mode, where the file is not ours."""
+    return "(hidden)" if shared.enabled() else repr(value)
+
+
+def _why(exc: Exception) -> str:
+    """What a failed file is reported as: shared mode names the kind of problem only."""
+    if not shared.enabled():
+        return str(exc)
+    if isinstance(exc, EntryError | shared.UnsafeFile):
+        return str(exc)  # worded without file content
+    return shared.reason(exc) if isinstance(exc, OSError) else type(exc).__name__
+
+
 class Store:
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or home()
         self.entries_dir = self.root / "entries"
         self.pending_dir = self.root / "pending"
-        self.cache_dir = self.root / "cache"
+        self.cache_dir = shared.cache_dir_for(self.root)  # shared mode: the account's own
         self.retracted_dir = self.root / "retracted"
         self.log_path = self.root / "log.jsonl"
         self.activity_path = self.root / "activity.jsonl"
 
     def _ensure(self) -> None:
-        for directory in (self.entries_dir, self.pending_dir, self.cache_dir):
-            directory.mkdir(parents=True, exist_ok=True)
+        for directory in (self.entries_dir, self.pending_dir):
+            shared.ensure_dir(directory)
         gitignore = self.root / ".gitignore"
-        if not gitignore.exists():
-            gitignore.write_text(_GITIGNORE, encoding="utf-8")
-            return
         # A journal created by an older version: add what it does not ignore yet.
         try:
-            text = gitignore.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+            text = shared.read_text(gitignore, 64 * 1024)
+        except FileNotFoundError:
+            shared.replace_text(gitignore, _GITIGNORE)
+            return
+        except (UnicodeDecodeError, shared.UnsafeFile):
             return
         present = {line.strip() for line in text.splitlines()}
         missing = [line for line in _GITIGNORE.splitlines() if line not in present]
         if missing:
             joint = "" if text.endswith("\n") or not text else "\n"
-            gitignore.write_text(text + joint + "\n".join(missing) + "\n", encoding="utf-8")
+            shared.replace_text(gitignore, text + joint + "\n".join(missing) + "\n")
 
     def _dir(self, pending: bool) -> Path:
         return self.pending_dir if pending else self.entries_dir
@@ -148,47 +165,55 @@ class Store:
         entries: list[Entry] = []
         errors: list[str] = []
         directory = self._dir(pending)
-        if not directory.is_dir():
-            return entries, errors
-        for path in sorted(directory.glob("*.md")):
+        try:
+            paths = shared.list_files(directory, ".md")
+        except OSError as exc:
+            return entries, [f"{directory.name}: {shared.reason(exc)}"]
+        for path in paths:
             try:
-                entry = parse(path.read_text(encoding="utf-8"))
+                entry = self._read(path)
                 if entry.id != path.stem:
-                    raise EntryError(f"id {entry.id!r} does not match the file name")
-            except (EntryError, OSError, UnicodeDecodeError) as exc:
-                errors.append(f"{path.name}: {exc}")
+                    raise EntryError(_ID_MISMATCH.format(_shown(entry.id)))
+            except (EntryError, OSError, UnicodeDecodeError, RecursionError) as exc:
+                errors.append(f"{path.name}: {_why(exc)}")
                 continue
             entries.append(entry)
         return entries, errors
 
+    @staticmethod
+    def _read(path: Path) -> Entry:
+        """One entry file, through the one reading path (safe in shared mode)."""
+        text, writer = shared.read_text_owner(path, shared.ENTRY_MAX_BYTES)
+        entry = parse(text)
+        entry.mark_writer(writer)
+        return entry
+
     def get(self, entry_id: str, pending: bool = False) -> Entry | None:
         path = self._path(entry_id, pending)
-        if not path.is_file():
+        if not shared.is_file(path) and not shared.enabled():
             return None
-        entry = parse(path.read_text(encoding="utf-8"))
+        try:
+            entry = self._read(path)
+        except FileNotFoundError:
+            return None
+        except shared.UnsafeFile as exc:
+            raise EntryError(f"{path.name}: {exc}") from None
         if entry.id != entry_id:
-            raise EntryError(f"file {path.name} holds id {entry.id!r}")
+            raise EntryError(f"file {path.name} holds id {_shown(entry.id)}")
         return entry
 
     def new_id(self, kind: Kind) -> str:
         while True:
             candidate = new_id(kind)
-            taken = any(self._path(candidate, p).exists() for p in (False, True))
-            if not taken and not (self.retracted_dir / f"{candidate}.md").exists():
+            taken = any(shared.exists(self._path(candidate, p)) for p in (False, True))
+            if not taken and not shared.exists(self.retracted_dir / f"{candidate}.md"):
                 return candidate
 
     def save(self, entry: Entry, pending: bool = False) -> Path:
         """Write through a temp file and rename, so a reader never sees half a file."""
         self._ensure()
         path = self._path(entry.id, pending)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{entry.id}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(dump(entry))
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        shared.atomic_write(path, dump(entry), prefix=f".{entry.id}.")
         return path
 
     def accept(self, entry_id: str) -> Entry:
@@ -203,35 +228,35 @@ class Store:
             self.save(entry)
             self.log("accept", ids=[entry_id])
             return entry
-        if self._path(entry_id, pending=False).exists():
+        if shared.exists(self._path(entry_id, pending=False)):
             raise EntryError(f"journal already has an entry {entry_id!r}; not overwriting it")
         entry = draft.model_copy(update={"reviewed": True, "last_verified": date.today()})
         self.save(entry)
-        self._path(entry_id, pending=True).unlink()
+        shared.unlink(self._path(entry_id, pending=True))
         self.log("accept", ids=[entry_id])
         return entry
 
     def reject(self, entry_id: str) -> None:
         path = self._path(entry_id, pending=True)
-        if not path.is_file():
+        if not shared.is_file(path):
             raise EntryError(f"no pending draft {entry_id!r}")
-        path.unlink()
+        shared.unlink(path)
         self.log("reject", ids=[entry_id])
 
     def set_mode(self, chosen: str) -> None:
         if chosen not in MODES:
             raise EntryError(f"unknown mode {chosen!r}")
         self._ensure()
-        (self.root / "mode").write_text(chosen + "\n", encoding="utf-8")
+        shared.replace_text(self.root / "mode", chosen + "\n")
 
     def retract(self, entry_id: str, reason: str, via: str = "cli") -> Path:
         """Take an entry out of the journal. The file moves to `retracted/`, it is not deleted."""
         path = self._path(entry_id, pending=False)
-        if not path.is_file():
+        if not shared.is_file(path):
             raise EntryError(f"no entry {entry_id!r} in the journal")
-        self.retracted_dir.mkdir(parents=True, exist_ok=True)
+        shared.ensure_dir(self.retracted_dir)
         target = self.retracted_dir / path.name
-        os.replace(path, target)
+        shared.move(path, target)
         self.log("retract", ids=[entry_id], reason=reason, via=via)
         return target
 
@@ -248,8 +273,7 @@ class Store:
         """Append one usage event. The log is what the evals read."""
         self._ensure()
         record = {"ts": datetime.now(UTC).isoformat(timespec="seconds"), "event": event, **fields}
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        shared.append_text(self.log_path, json.dumps(record, ensure_ascii=False) + "\n")
 
     def activity(self, event: str, root: Path | str, **fields: object) -> None:
         """Append one project activity event. Read by `grabli status`.
@@ -264,25 +288,32 @@ class Store:
             "root": str(Path(root).resolve()),
             **{key: value for key, value in fields.items() if value is not None},
         }
-        with self.activity_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        shared.append_text(self.activity_path, json.dumps(record, ensure_ascii=False) + "\n")
 
-    def shown_ids(self, session_id: str) -> set[str]:
-        """Entries a hook has already delivered in this session."""
+    def shown_ids(self, session_id: str) -> set[str] | None:
+        """Entries a hook has already delivered in this session; None when the log cannot be
+        read at all (then nothing is known, and a caller must not act on a guess)."""
         shown: set[str] = set()
-        if not session_id or not self.log_path.is_file():
+        if not session_id or not shared.is_file(self.log_path):
             return shown
-        with self.log_path.open(encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if record.get("session_id") != session_id:
-                    continue
-                if record.get("event") not in _SHOWN_EVENTS:
-                    continue
-                if record.get("source") in _CONTEXT_LOST:
-                    shown.clear()  # the agent no longer has what was delivered before this
-                shown.update(record.get("ids") or [])
+        try:
+            lines = shared.log_lines(self.log_path, errors="replace")  # a bad line is skipped
+        except OSError:
+            return None  # a link or FIFO in place of the log, no access
+        for line in lines:
+            record = shared.json_line(line)
+            if record is not None:
+                self._note_shown(record, session_id, shown)
         return shown
+
+    @staticmethod
+    def _note_shown(record: dict, session_id: str, shown: set[str]) -> None:
+        if record.get("session_id") != session_id:
+            return
+        if record.get("event") not in _SHOWN_EVENTS:
+            return
+        if record.get("source") in _CONTEXT_LOST:
+            shown.clear()  # the agent no longer has what was delivered before this
+        ids = record.get("ids")
+        if isinstance(ids, list):
+            shown.update(i for i in ids if isinstance(i, str))

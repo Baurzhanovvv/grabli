@@ -14,11 +14,11 @@ grabli observes. It starts no agents and assigns no work.
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from . import shared
 from .store import Store
 
 WORKING_WITHIN = timedelta(hours=1)  # a turn with no event for this long is taken as dead
@@ -117,15 +117,21 @@ def _expired(session: dict, now: datetime) -> str:
 
 
 def _events(store: Store) -> list[dict]:
-    if not store.activity_path.is_file():
+    if not shared.is_file(store.activity_path):
         return []
     events = []
-    # One damaged line (a hand edit, a cut-off write) must not take the whole view down.
-    for line in store.activity_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    # One damaged line (a hand edit, a cut-off write, a nesting bomb) must not take the view down.
+    try:
+        lines = shared.log_lines(store.activity_path)
+    except shared.UnsafeFile:
+        return []
+    for line in lines:
+        record = shared.json_line(line)
+        if record is None:
+            continue
         try:
-            record = json.loads(line)
             record["at"] = datetime.fromisoformat(record["ts"])
-        except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError):
             continue
         if record["at"].tzinfo is None:
             record["at"] = record["at"].replace(tzinfo=UTC)

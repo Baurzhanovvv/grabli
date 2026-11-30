@@ -516,3 +516,41 @@ def test_listed_titles_carry_the_unreviewed_mark(make_entry):
     text = render([make_entry()], "по стеку", [make_entry(), make_entry(reviewed=False)])
     listing = text.split("только заголовки")[1]
     assert listing.count("не проверено") == 1
+
+
+def _blocking(payload) -> int:
+    out, err = io.StringIO(), io.StringIO()
+    return hooks.run(
+        "pre-edit", stdin=io.StringIO(json.dumps(payload)), stdout=out, stderr=err, block=True
+    )
+
+
+def test_a_broken_byte_in_the_log_does_not_make_the_block_refuse_forever(repo, store, make_entry):
+    make_entry()
+    payload = {
+        "session_id": "s1",
+        "tool_input": {"file_path": str(repo / "backend" / "src" / "reports" / "ytd.service.ts")},
+    }
+    assert _blocking(payload) == hooks.BLOCK_EXIT_CODE
+    with store.log_path.open("ab") as handle:
+        handle.write(b"\xff\xfe broken\n")
+    assert store.shown_ids("s1")  # the good lines are still read
+    assert _blocking(payload) == 0  # the retry goes through
+
+
+def test_an_unreadable_log_never_blocks(repo, store, make_entry, monkeypatch):
+    make_entry()
+    payload = {
+        "session_id": "s1",
+        "tool_input": {"file_path": str(repo / "backend" / "src" / "reports" / "ytd.service.ts")},
+    }
+    store.log("x")
+
+    def unreadable(*_a, **_k):
+        raise PermissionError("no access")
+
+    monkeypatch.setattr("grabli.shared.log_lines", unreadable)
+    assert store.shown_ids("s1") is None
+    assert _blocking(payload) == 0  # unknown what was shown: do not get in the way
+    events = [event["event"] for event in log_events(store)]
+    assert "pre_edit" not in events and "hook_error" not in events  # no guess, no crash

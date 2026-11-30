@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import shared
 from .semantic import (
     KINDS,
     LIMIT_MAX,
@@ -140,18 +141,16 @@ class Daemon:
             raise SemanticError(f"путь сокета длиннее {_PATH_MAX} байт: сократи GRABLI_HOME")
         run = self.path.parent
         try:
-            run.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(run, 0o700)
-            fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = shared.prepare_run(run, self.lock)
         except OSError as exc:
-            raise SemanticError(f"каталог {run.name}/ недоступен: {exc.strerror}") from exc
+            raise SemanticError(shared.run_error(run, exc)) from exc
         if not self._take(fd):
             os.close(fd)
             raise SemanticError("демон уже запущен: второй не нужен")
         self._lock_fd = fd
         try:
             self._refuse_foreign_file()
-            self.state.write_text("loading\n", encoding="utf-8")
+            shared.write_text(self.state, "loading\n")
         except BaseException:
             self.close()
             raise
@@ -179,10 +178,10 @@ class Daemon:
     def _listen(self) -> None:
         """Bind the socket; under the lock any socket at the path is a dead daemon's."""
         self._refuse_foreign_file()
-        self.path.unlink(missing_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        previous = os.umask(0o177)
+        previous = os.umask(0o777 ^ shared.socket_mode())  # the mode comes from the umask
         try:
+            self.path.unlink(missing_ok=True)  # shared: a dead daemon's may be foreign
             server.bind(str(self.path))
         except OSError as exc:
             server.close()
@@ -190,7 +189,6 @@ class Daemon:
         finally:
             os.umask(previous)
         self._inode = self.path.lstat().st_ino
-        os.chmod(self.path, 0o600)
         server.listen(_BACKLOG)
         server.setblocking(False)
         self._server = server
@@ -213,7 +211,7 @@ class Daemon:
             self._index.close()
             self._index = None
         if self._lock_fd is not None:
-            self.state.unlink(missing_ok=True)
+            shared.unlink(self.state, missing_ok=True, quiet=True)
             os.close(self._lock_fd)
             self._lock_fd = None
 
@@ -231,7 +229,7 @@ class Daemon:
             if self._stop.is_set():
                 return
             self._listen()
-            self.state.write_text("ready\n", encoding="utf-8")
+            shared.write_text(self.state, "ready\n")
             self.ready.set()
             self._loop()
         finally:
