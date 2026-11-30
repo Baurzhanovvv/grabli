@@ -627,3 +627,27 @@ def test_cli_roundtrip(store, capsys, monkeypatch):
 def test_state_errors_type(store):
     with pytest.raises(StateError):
         State(store).set("pm", "k", [1])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "com.company.surveyJsonService.SurveyJsonServiceImpl.processRequestHandler",
+        "config.keyJsonSerializer.configurationOptions.defaultValueProvider",
+        "at com.example.surveyJsonService.SurveyJsonServiceImpl.process(Impl.java:42)",
+        "at org.acme.keyJsonSerializer.configurationOptions.DefaultProvider.get(Default.java:7)",
+        "foo_eyJabcdefghijkl.klmnopqrstuvw.vwxyzabcdefghi",  # after a word character
+        "1eyJabcdefghijkl.klmnopqrstuvw.vwxyzabcdefghi",
+        "aeyJ" * 200_000,  # linear: no valid start anywhere
+        "x.aeyJabcdefghijkl.klmnopqrstuvw.vwxyzabcdefghi",
+    ],
+)
+def test_camel_case_identifiers_and_stack_traces_are_not_a_jwt(text):
+    assert find_secret(text) is None
+    assert not _jwt_found(text)
+
+
+def test_a_jwt_after_a_camel_case_neighbour_is_still_caught():
+    text = "surveyJsonService " + _JWT_BODY
+    assert find_secret(text) == "JWT on line 1"
+    assert _jwt_found("a.surveyJson." + _JWT_BODY)

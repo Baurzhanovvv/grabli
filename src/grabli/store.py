@@ -65,6 +65,18 @@ _JWT_SERIES = re.compile(r"[A-Za-z0-9_.-]+")
 _JWT_MIN = 10
 
 
+def _jwt_start(head: str) -> int:
+    """The first `eyJ` that begins a segment or follows a character that is not a word one, or -1.
+
+    Not `head.find`: `eyJ` inside `surveyJsonService` is a camelCase identifier, not a header.
+    One pass: each `find` continues after the previous hit.
+    """
+    start = head.find("eyJ")
+    while start > 0 and (head[start - 1].isalnum() or head[start - 1] == "_"):
+        start = head.find("eyJ", start + 1)
+    return start
+
+
 def _has_jwt(line: str) -> bool:
     """Three dot-separated segments: `eyJ` plus 10 characters, then two of 10 or more.
 
@@ -76,7 +88,7 @@ def _has_jwt(line: str) -> bool:
     for series in _JWT_SERIES.findall(line):
         parts = series.split(".")
         for head, middle, tail in zip(parts, parts[1:], parts[2:], strict=False):
-            start = head.find("eyJ")  # the first one leaves the longest rest
+            start = _jwt_start(head)
             if start < 0 or len(head) - start - 3 < _JWT_MIN:
                 continue
             if len(middle) >= _JWT_MIN and len(tail) >= _JWT_MIN:

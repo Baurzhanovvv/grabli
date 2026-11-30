@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import resource
 import selectors
 import socket
@@ -21,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,6 +43,7 @@ from .semantic import (
     state_path,
 )
 from .semantic_index import Embedder, Interrupted, VectorIndex
+from .semantic_pairs import PAGE_MAX, Pairs
 from .state_checks import NAMESPACE_RE
 from .store import Store
 
@@ -50,6 +53,12 @@ _PATH_MAX = 103  # sun_path is 104 bytes on macOS, 108 on Linux; stay under both
 _SEND_TIMEOUT = 0.5
 _LOCK_RETRY = 0.05
 _POLL = 0.2  # how often the loop looks at the stop flag and at the deadlines
+
+
+_TOKEN_RE = re.compile(r"^[a-z0-9]{1,64}$")
+MEMBERS_MAX = 20000  # documents of one set; one request carries at most as many
+MEMBER_SETS = 4  # sets kept at once
+_WAITING_PASSES = 8
 
 
 class _Bad(Exception):
@@ -118,6 +127,8 @@ class Daemon:
         self._server: socket.socket | None = None
         self._inode: int | None = None
         self._index: VectorIndex | None = None
+        self._pairs: Pairs | None = None
+        self._members: OrderedDict[str, set[str]] = OrderedDict()
         self._embedder: Embedder | None = None
         self._started = time.monotonic()
 
@@ -237,6 +248,7 @@ class Daemon:
                         self._accept_all(selector)
                     else:
                         self._on_readable(selector, key.fileobj, key.data)
+                self._read_waiting(selector)
                 self._expire(selector)
         finally:
             for key in list(selector.get_map().values()):
@@ -262,6 +274,19 @@ class Daemon:
     def _drop(selector: selectors.BaseSelector, conn: socket.socket) -> None:
         selector.unregister(conn)
         conn.close()
+
+    def _read_waiting(self, selector: selectors.BaseSelector) -> None:
+        """Whatever a client has already sent is read before any deadline is looked at: a request
+        that waited in a buffer while the daemon was busy with another one is not late."""
+        for _ in range(
+            _WAITING_PASSES
+        ):  # bounded: a client that never stops sending is not waited on
+            ready = [key for key, _ in selector.select(0) if key.data is not None]
+            if not ready:
+                return
+            for key in ready:
+                if key.fileobj.fileno() != -1 and key.fileobj in selector.get_map():
+                    self._on_readable(selector, key.fileobj, key.data)
 
     def _expire(self, selector: selectors.BaseSelector) -> None:
         now = time.monotonic()
@@ -329,7 +354,13 @@ class Daemon:
             return _error("bad_json")
         if not isinstance(request, dict):
             return _error("bad_request")
-        operations = {"search": self._search, "neighbors": self._neighbors, "status": self._status}
+        operations = {
+            "search": self._search,
+            "neighbors": self._neighbors,
+            "neighbors_all": self._neighbors_all,
+            "members": self._members_op,
+            "status": self._status,
+        }
         name = request.get("op")
         operation = operations.get(name) if isinstance(name, str) else None
         if operation is None:
@@ -374,6 +405,68 @@ class Daemon:
         if found is None:
             return _error("unknown_document")
         return {"ok": True, "results": [_item(*row) for row in found]}
+
+    def _members_op(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Collect a set of documents under a token, in chunks, for `neighbors_all`."""
+        token, add = request.get("token"), request.get("add", [])
+        if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
+            raise _Bad("bad_token")
+        if not isinstance(add, list) or len(add) > MEMBERS_MAX:
+            raise _Bad("bad_add")
+        keys: set[str] = set()
+        for item in add:
+            ok = isinstance(item, list) and len(item) == 2 and item[0] in KINDS
+            if not ok or not isinstance(item[1], str) or not 0 < len(item[1]) <= 400:
+                raise _Bad("bad_add")
+            keys.add(f"{item[0]}:{item[1]}")
+        if request.get("reset") is True or token not in self._members:
+            self._members[token] = set()
+        self._members.move_to_end(token)
+        while len(self._members) > MEMBER_SETS:
+            self._members.popitem(last=False)  # the oldest set goes
+        have = self._members[token]
+        if len(have | keys) > MEMBERS_MAX:
+            del self._members[token]
+            raise _Bad("too_many")
+        have |= keys
+        return {"ok": True, "count": len(have)}
+
+    def _neighbors_all(self, request: dict[str, Any]) -> dict[str, Any]:
+        k = _limit(request, "k", 3)
+        threshold = request.get("threshold", 0.0)
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, int | float)
+            or not -1.0 <= threshold <= 1.0
+        ):
+            raise _Bad("bad_threshold")
+        offset = request.get("offset", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise _Bad("bad_offset")
+        limit = request.get("limit", PAGE_MAX)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= PAGE_MAX:
+            raise _Bad("bad_limit")
+        token = request.get("members")
+        members = None
+        if token is not None:
+            members = self._members.get(token) if isinstance(token, str) else None
+            if members is None:
+                return _error("unknown_members")  # never sent, or pushed out by newer sets
+        assert self._index is not None
+        self._sync()
+        if self._pairs is None or self._pairs.index is not self._index:
+            self._pairs = Pairs(self._index)
+        try:
+            pairs, following, total = self._pairs.page(k, float(threshold), offset, limit, members)
+        except ImportError:
+            return _error("no_numpy")
+        return {
+            "ok": True,
+            "pairs": pairs,
+            "next": following,
+            "total": total,
+            "version": self._index.generation,
+        }
 
     def _status(self, _: dict[str, Any]) -> dict[str, Any]:
         assert self._index is not None and self._embedder is not None

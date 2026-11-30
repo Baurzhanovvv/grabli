@@ -394,3 +394,28 @@ def test_main_package_imports_no_heavy_modules():
     )
     done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-500:]
+
+
+def test_generation_grows_only_when_the_documents_change(short_home):
+    embedder = FakeEmbedder()
+    index = VectorIndex(short_home, embedder)
+    add_entry(short_home, "Первая запись про машину", "Текст раз.")
+    index.sync()
+    gen = index.generation
+    index.sync()  # nothing changed
+    assert index.generation == gen
+
+    add_entry(short_home, "Вторая запись про деньги", "Текст два.")
+    embedder.broken = True  # the sync fails again and again, and changes nothing
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            index.sync()
+        assert index.generation == gen
+
+    embedder.broken = False
+    index.sync()
+    assert index.generation > gen
+    gen = index.generation
+    (short_home.entries_dir / next(short_home.entries_dir.glob("*.md")).name).unlink()
+    index.sync()
+    assert index.generation > gen

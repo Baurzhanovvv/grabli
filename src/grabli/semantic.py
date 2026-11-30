@@ -6,7 +6,11 @@ heavy, and every failure of the daemon reads as "there is no semantic search": t
 falls back to the lexical one.
 
 Protocol: one JSON object per line, in both directions. Requests carry `op`:
-`search {query, limit, scope, namespace?}`, `neighbors {kind, id, k}`, `status`.
+`search {query, limit, scope, namespace?}`, `neighbors {kind, id, k}`,
+`neighbors_all {k, threshold, offset, limit, members?}` (the nearest documents of every
+document, one page of documents per request; needs numpy in the daemon), `members {token,
+add, reset?}` (collects, in chunks, the set of documents `neighbors_all` is confined to),
+`status`.
 A reply is `{"ok": true, ...}` or `{"ok": false, "error": <code>}`.
 """
 

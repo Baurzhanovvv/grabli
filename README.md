@@ -144,6 +144,7 @@ Or just tell the agent: *"log this mistake in grabli"*.
 | `grabli state get\|set\|list\|delete\|namespaces` | Agent state records |
 | `grabli state search <query>` | Search the state by words and, with the daemon, by meaning |
 | `grabli semantic serve` / `status` | Run the optional embedding daemon / check it |
+| `grabli graph [--project] [--namespace] [--no-similar] [--max-nodes]` | Memory graph as JSON on stdout, for an outside viewer |
 | `grabli serve` | MCP server: `search`, `propose`, `retract`, `status`, `state_*` (incl. `state_search`) |
 | `grabli hook <event>` | Hook handlers, called by Claude Code |
 

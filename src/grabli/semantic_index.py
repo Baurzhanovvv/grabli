@@ -105,6 +105,7 @@ class VectorIndex:
         self.embedder = embedder
         self.path = store.cache_dir / "semantic.sqlite"
         self.memory: dict[str, Doc] = {}
+        self.generation = 0  # grows with every change of `memory`; caches of it key on this
         self.skipped: dict[str, str] = {}  # document -> fingerprint the model failed on
         self.synced_at: float | None = None
         self._stop: Callable[[], bool] = lambda: False
@@ -149,6 +150,7 @@ class VectorIndex:
             if self.memory and len(vector) != len(next(iter(self.memory.values())).vector):
                 raise ValueError("vectors of different sizes in the cache")
             self.memory[doc] = Doc(kind, ident, namespace, fingerprint, expires, vector)
+        self.generation += 1
 
     def close(self) -> None:
         db = getattr(self, "db", None)
@@ -332,8 +334,35 @@ class VectorIndex:
     ) -> None:
         """One transaction: drop, upsert, re-date, remember the group. Memory follows the commit.
 
-        A group with no signature is forgotten.
+        A group with no signature is forgotten. `generation` grows only if memory changed.
         """
+        self._commit(stale, upserts, moved, group, signature, skip or {}, forget or [])
+        changed = bool(upserts or moved) or any(doc in self.memory for doc in stale)
+        for doc in stale:
+            self.memory.pop(doc, None)
+        for doc, (source, vector) in upserts.items():
+            fingerprint = _fingerprint(source.text)
+            self.memory[doc] = Doc(
+                source.kind, source.ident, source.namespace, fingerprint, source.expires, vector
+            )
+        for doc, expires in moved.items():
+            self.memory[doc] = replace(self.memory[doc], expires=expires)
+        if changed:
+            self.generation += 1
+        for doc in forget or []:
+            self.skipped.pop(doc, None)
+        self.skipped.update(skip or {})
+
+    def _commit(
+        self,
+        stale: list[str],
+        upserts: dict[str, tuple[Source, array]],
+        moved: dict[str, float | None],
+        group: str | None,
+        signature: str | None,
+        skip: dict[str, str],
+        forget: list[str],
+    ) -> None:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for doc in stale:
@@ -353,9 +382,9 @@ class VectorIndex:
                 )
             for doc, expires in moved.items():
                 self.db.execute("UPDATE docs SET expires = ? WHERE doc = ?", (expires, doc))
-            for doc in forget or []:
+            for doc in forget:
                 self.db.execute("DELETE FROM skipped WHERE doc = ?", (doc,))
-            for doc, fingerprint in (skip or {}).items():
+            for doc, fingerprint in skip.items():
                 self.db.execute("INSERT OR REPLACE INTO skipped VALUES (?, ?)", (doc, fingerprint))
             if group is not None and signature is not None:
                 self.db.execute("INSERT OR REPLACE INTO groups VALUES (?, ?)", (group, signature))
@@ -365,18 +394,6 @@ class VectorIndex:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        for doc in stale:
-            self.memory.pop(doc, None)
-        for doc, (source, vector) in upserts.items():
-            fingerprint = _fingerprint(source.text)
-            self.memory[doc] = Doc(
-                source.kind, source.ident, source.namespace, fingerprint, source.expires, vector
-            )
-        for doc, expires in moved.items():
-            self.memory[doc] = replace(self.memory[doc], expires=expires)
-        for doc in forget or []:
-            self.skipped.pop(doc, None)
-        self.skipped.update(skip or {})
 
     # --- queries -----------------------------------------------------------
 

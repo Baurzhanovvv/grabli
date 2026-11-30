@@ -10,7 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import StrictInt
 
 from .index import Index
-from .models import EntryError, Kind, build
+from .models import Entry, EntryError, Kind, build
 from .state_search import do_state_search
 from .state_tools import (
     STATE_DELETE_DESCRIPTION,
@@ -165,6 +165,39 @@ def do_propose(
     `reviewed` is true only when a human wrote the entry themselves.
     """
     auto = mode() == "auto"
+    rejected = _rejection(title, body, project, stack, paths, repo, commit, found_by)
+    if rejected:
+        return rejected
+    today = date.today()
+    source = {"repo": repo, "commit": commit, "found_by": found_by}
+    try:
+        entry = build(
+            {
+                "id": store.new_id(kind),
+                "kind": kind,
+                "title": title,
+                "body": body,
+                "project": project,
+                "stack": stack or [],
+                "paths": paths or [],
+                "source": source if any(source.values()) else None,
+                "created": today,
+                "last_verified": today,
+                "reviewed": reviewed if auto else True,  # a queued draft is reviewed on accept
+            }
+        )
+    except EntryError as exc:
+        return {"status": "rejected", "reason": str(exc)}
+
+    if auto:
+        existing = _duplicate(store, entry, via)
+        if existing:
+            return existing
+    return _save(store, entry, auto, via)
+
+
+def _rejection(title, body, project, stack, paths, repo, commit, found_by) -> dict[str, Any] | None:
+    """Why a proposal is refused before it is built (too long, a secret), or None."""
     too_long = _too_long(
         title=(title or "").strip(),
         body=body or "",
@@ -194,45 +227,34 @@ def do_propose(
                 "reason": f"В поле `{field}` похоже есть секрет ({found.split(' on line')[0]}). "
                 "Убери значение и предложи снова.",
             }
-    today = date.today()
-    source = {"repo": repo, "commit": commit, "found_by": found_by}
-    try:
-        entry = build(
-            {
-                "id": store.new_id(kind),
-                "kind": kind,
-                "title": title,
-                "body": body,
-                "project": project,
-                "stack": stack or [],
-                "paths": paths or [],
-                "source": source if any(source.values()) else None,
-                "created": today,
-                "last_verified": today,
-                "reviewed": reviewed if auto else True,  # a queued draft is reviewed on accept
-            }
-        )
-    except EntryError as exc:
-        return {"status": "rejected", "reason": str(exc)}
+    return None
 
-    if auto:
-        existing = store.find_by_title(entry.title, entry.kind)
-        if existing:
-            # The same lesson again: one entry instead of a pile of copies. The date of an
-            # entry a human reviewed is theirs to move, so only unreviewed ones are refreshed.
-            if not existing.reviewed:
-                store.save(existing.model_copy(update={"last_verified": today}))
-            store.log("propose", ids=[existing.id], kind=kind, via=via, mode="auto", duplicate=True)
-            return {
-                "status": "exists",
-                "id": existing.id,
-                "existing": {"title": existing.title, "body": existing.body[:_EXISTING_CHARS]},
-                "hint": "Запись с таким заголовком уже есть, новая не создана. Если твоя запись "
-                "о другом, предложи её с другим заголовком.",
-            }
+
+def _duplicate(store: Store, entry: Entry, via: str) -> dict[str, Any] | None:
+    """The answer for a proposal that repeats an active entry, or None when it is new."""
+    existing = store.find_by_title(entry.title, entry.kind)
+    if not existing:
+        return None
+    # The same lesson again: one entry instead of a pile of copies. The date of an
+    # entry a human reviewed is theirs to move, so only unreviewed ones are refreshed.
+    if not existing.reviewed:
+        store.save(existing.model_copy(update={"last_verified": date.today()}))
+    store.log("propose", ids=[existing.id], kind=entry.kind, via=via, mode="auto", duplicate=True)
+    return {
+        "status": "exists",
+        "id": existing.id,
+        "existing": {"title": existing.title, "body": existing.body[:_EXISTING_CHARS]},
+        "hint": "Запись с таким заголовком уже есть, новая не создана. Если твоя запись "
+        "о другом, предложи её с другим заголовком.",
+    }
+
+
+def _save(store: Store, entry: Entry, auto: bool, via: str) -> dict[str, Any]:
     # Save first: looking for similar entries is a convenience and must not lose the entry.
     store.save(entry, pending=not auto)
-    store.log("propose", ids=[entry.id], kind=kind, via=via, mode="auto" if auto else "review")
+    store.log(
+        "propose", ids=[entry.id], kind=entry.kind, via=via, mode="auto" if auto else "review"
+    )
     similar: list[dict[str, str]] = []
     warnings: list[str] = []
     try:

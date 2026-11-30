@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import hooks, install, semantic_cli, state_cli, status
+from . import graph_cli, hooks, install, semantic_cli, state_cli, status
 from .context import project_root, repo_root
 from .index import Index
 from .models import EntryError, dump
@@ -320,6 +320,7 @@ def _parser() -> argparse.ArgumentParser:
     progress.set_defaults(run=_status)
     state_cli.add_parser(commands)
     semantic_cli.add_parser(commands)
+    graph_cli.add_parser(commands)
 
     recent = commands.add_parser("recent", help="последние записи журнала")
     recent.add_argument("--limit", type=int, default=10)

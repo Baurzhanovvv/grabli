@@ -418,6 +418,7 @@ is searched as is, with a warning, and is never deleted.
 | `grabli state get\|set\|delete <ns> <key>` | State records; `set` takes JSON from the argument or stdin, `--ttl SECONDS`. |
 | `grabli state search <query> [--namespace] [--limit]` | Search the state (8.6). |
 | `grabli semantic serve` / `status` | Run the embedding daemon / ask whether it is up (8.6). |
+| `grabli graph [--project P] [--namespace N] [--no-similar] [--max-nodes N]` | The memory graph as JSON on stdout, for an outside viewer (8.7). |
 | `grabli state list <ns>` / `namespaces` | Keys of a namespace / all namespaces. |
 | `grabli hook <event> [--block]` | Hook handlers; read hook JSON from stdin. |
 
@@ -538,11 +539,13 @@ object per line, one request per connection:
 |---|---|---|
 | `search` | `query`, `limit` 1..50 (default 10), `scope` `journal`/`state`/`all` (default `all`), `namespace?` | `{ok: true, results: [{kind, id, score, namespace?, key?}]}` |
 | `neighbors` | `kind` `journal`/`state`, `id` (entry id, or `namespace/key`), `k` 1..50 (default 5) | same; the document itself is excluded, any kind |
+| `neighbors_all` | `k` 1..50 (default 3), `threshold` -1..1 (default 0), `offset` (default 0), `limit` 1..1000 documents per page (default 1000), `members?` token of a set | `{ok: true, pairs: [[kind, id, kind, id, cosine], ...], next, total, version}`: for every document of the page, up to k nearest (itself excluded) with cosine at least `threshold`, best first; equal cosines go to the document that comes first in the sorted list of keys (`kind:id`); `next` is the offset of the next page or null; `version` changes when the documents of the index do. With `members` both the documents and their neighbours are taken from that set only (`total` is its size); an unknown token is `unknown_members`. A page is cut so that it holds at most 4000 rows (`limit` is lowered to 4000 / k, `next` says where to go on), which keeps a reply far under the client's 4 MB |
+| `members` | `token` (`[a-z0-9]{1,64}`), `add` (list of `[kind, id]`, a request line is 64 KB, so a set comes in chunks), `reset?` | `{ok: true, count}`: adds documents to the set of the token (`reset` starts it anew). At most 20000 documents per set (`too_many` drops the set) and 4 sets at a time: the oldest goes |
 | `status` | | `{ok: true, pid, model, docs: {journal, state}, skipped, uptime_s, synced_at, peak_rss_mb}` |
 
 A failure is `{ok: false, error: <code>}`: `bad_json`, `bad_request`,
 `unknown_op`, `bad_query`, `bad_limit`, `bad_k`, `bad_scope`, `bad_namespace`,
-`bad_kind`, `bad_id`, `unknown_document`, `too_large`, `internal`. Limits: a
+`bad_kind`, `bad_id`, `bad_threshold`, `bad_offset`, `bad_token`, `bad_add`, `too_many`, `unknown_document`, `unknown_members`, `no_numpy`, `too_large`, `internal`. Limits: a
 request line is at most 64 KB (`too_large`; the rest of it is read and dropped
 until the connection ends or its 1 s run out); the client has 0.2 s to connect
 and 2 s for the reply; a query is cut to 2000 characters. `namespace` narrows
@@ -585,6 +588,103 @@ queries with an answer; section 12.1.1): hit@3 0.82 for `fts` and 0.93 for
 `hybrid`. Daemon: 1.1 s from launch to the first reply on 13 documents with
 the model files on disk, 4.3 s including the index of 126 entries; about
 725 MB resident and 1.1 GB peak on 13 documents.
+
+### 8.7 Memory graph
+
+`grabli graph` prints the memory as a graph of notes for an outside viewer (a desktop
+panel draws nodes and links, a click opens a card). Read-only; the same loaders as
+everything else, so unreadable files are skipped. There is no MCP tool: agents do not need it.
+The model is never loaded: `similar` links come from the daemon (8.6) or are absent.
+
+```
+{"generated": "<UTC, %Y-%m-%dT%H:%M:%SZ>", "mode": "semantic" | "plain", "truncated": bool,
+ "similar": "full" | "none" | "off", "counts": {...}, "nodes": [...],
+ "edges": [{"source", "target", "type", ...}]}
+```
+
+`truncated` is about nodes only: documents were left out (`--max-nodes`). `similar` says what
+became of the links by meaning: `full` (the whole set), `none` (no daemon, or it did not
+answer in time, or answered oddly: no `similar` edges at all, never a part of them), `off`
+(`--no-similar`, or fewer than two documents in the graph: nobody to be near, so the daemon
+is not asked). `mode` is `semantic` exactly when `similar` is `full`.
+
+**Nodes.** `id` is unique and stable (`<type>:<name>`, so a project called like an
+entry id does not collide); every node has `type` and `label` (cut to 200 characters).
+In every text that comes from a file (title, project, tag, state key) characters of the
+categories Cc, Cf, Cs and Co (control, bidi and zero-width, surrogates, private use) are
+replaced with U+FFFD, as in labels so in ids. The name of a project, tag or state key in an id
+is kept as it is when it is clean and at most 64 characters (state key: 300); otherwise it is
+cleaned and cut, with `~` and 8 hex digits of a hash of the original at the tail, so two
+different names never share an id.
+
+| `type` | `id` | Fields besides `label` |
+|---|---|---|
+| `entry` | `entry:<entry id>` | `entry_id`, `kind`, `project`, `stack` (at most 20 tags), `reviewed`, `created`, `superseded`; `label` is the title |
+| `state` | `state:<namespace>/<key>` | `namespace`, `key`, `updated`, `by`; `label` is `namespace/key`. Expired and broken records are not shown |
+| `project`, `stack`, `namespace`, `actor` | `<type>:<name>` | none; `actor` is the `by` of a state record |
+| `ref` | `ref:<KEY>` | none; `label` is the task key and nothing else |
+
+A `ref` is a task key `(?<![\w-])[A-Z][A-Z0-9]{1,9}-\d{1,6}(?!\w)` (`DEMO-12`): not after a
+letter, digit or hyphen (`x-AB-1` is not one), at most 6 digits and no letter after them
+(`DEMO-1a`, `DEMO-1234567` are not). Prefixes that are obviously not tasks are skipped:
+`UTF`, `SHA`, `ISO`, `RFC`, `CVE`, `MD`, `TLS`, `SSL`, `HTTP`, `AES`, `RSA`, `CRC`, `IEEE`.
+Keys are taken from the title and body of an entry and from the key of a state record, and
+from nowhere else: a state value never gives a `ref`, since a value is data. A key becomes a
+node only if two different documents mention it, or if a state record has it in its own key
+(`task.DEMO-12`). Besides, its prefix must be a tracker's: one that stands in the key of at
+least one state record, or in at least three different journal entries (distinct entries,
+not mentions); that is how `GPT-4`, `COVID-19` and `PEP-8` stay out unless the owner uses
+them as task keys. The rule looks at the whole journal and state, before any filter.
+
+**Caps per document.** One document brings at most 20 tags and 20 task keys into the graph
+(the keys named by a state record's own key first, then in alphabetical order); the rest is
+dropped, and `counts.dropped` is how many were, over the documents shown.
+
+**Edges.** Each is `{source, target, type}`; the order of nodes and edges is fixed (by
+type, then id), so two calls give the same JSON apart from `generated`, whatever the
+hash seed of the process.
+
+| `type` | From | Source of the link |
+|---|---|---|
+| `in_project`, `has_stack` | entry to project, tag | `project` and `stack` of the entry |
+| `supersedes` | entry to entry | `superseded_by`: the new one (source) replaces the old (target). The old one stays in the graph with `superseded: true`; with no such new entry, or when an entry names itself, there is no edge |
+| `in_namespace`, `written_by` | state to namespace, actor | namespace of the record, `by` |
+| `mentions` | document to `ref` | the task keys above |
+| `links` | entry to entry | `[[id]]` in the body, only to an existing entry, never to itself |
+| `similar` | document to document | the daemon's `neighbors_all` (8.6), 3 per document; undirected, one edge per pair (`source` < `target`), with `score` |
+
+**Similar.** A neighbour counts if its cosine is at least `SIMILAR_THRESHOLD` = 0.90 and it
+is itself in the graph. e5-small compresses cosines: on 66 unrelated pairs of synthetic
+Russian notes they lay between 0.83 and 0.91 (median 0.86), on 7 pairs that are about one
+thing between 0.87 and 0.94. At 0.90 five of seven related pairs pass, one of six
+same-topic-different-problem pairs and one of 66 unrelated pairs pass too; 0.85 passes all
+the related ones and 53 of 66 unrelated. A small sample, a threshold for a picture, not a
+classifier. The client asks `status` first (it must say `ok: true`), sends the documents of the
+graph to the daemon in chunks (`members`), then asks `neighbors_all` page by page (500
+documents) confined to that set, so the three nearest are found among the documents shown and
+a filter or a cut does not leave them without links. One matrix product per page in the daemon,
+which needs numpy (`no_numpy` otherwise, and so `none`). All requests share 5 seconds (`SIMILAR_BUDGET`) and use
+the client's own timeouts, cut to what is left. If any page fails, is odd, comes with another
+`version` than the first, or the time runs out, `similar` is `none` and no `similar` edge is
+shown. A score outside [-1, 1] (a tolerance of 0.001 for rounding, clamped) drops the link.
+Measured on the test embedder: 2000 entries and 5000 records, all 7000 in the graph, take
+1.5 s with 4804 links, the same in a second run.
+
+**Options.** `--project P` and `--namespace N` narrow the graph to the entries of the
+project and the state records of the namespace (both given: both) and their surroundings:
+the documents that share a `ref` with them, link to them or are linked from them, replace
+them or are replaced by them. `--max-nodes N` (default 2000, 1 to 10000; an integer): documents
+are taken in order, the filter's own documents first and the surroundings after, each group
+the freshest first (entries by `created`, records by `updated`); one that does not fit
+(itself, its surroundings and the task keys it brings) is skipped and the next one is tried;
+`truncated` is `true` if any was left out. `counts` has the numbers of nodes and edges (also
+by type), `documents` shown, `documents_total` before the cut, `skipped` unreadable files and
+`dropped` (above).
+
+**What is not in the output.** No bodies, no state values, no paths (`paths`, `source`), no
+file system path of any kind; the only text taken from a document is its title or
+`namespace/key` (both checked for secrets on write), a tag, a project name, and a bare
+task key. Cost: 2000 entries and 5000 state records without `similar` take about 0.6 s.
 
 ## 9. Secrets
 
